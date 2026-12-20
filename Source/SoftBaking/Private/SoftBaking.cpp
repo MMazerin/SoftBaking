@@ -128,6 +128,26 @@ static int32 LightingDependencies(UWorld* W)
     return Count;
 }
 
+// Check the live material slots again immediately before changing any light.
+static int32 DisableNativeLights(UWorld* W, bool Locked)
+{
+    if (Locked || LightingDependencies(W) > 0) return 0;
+    int32 Disabled = 0;
+    for (TActorIterator<AActor> It(W); It; ++It)
+    {
+        if (!It->GetClass()->HasAnyClassFlags(CLASS_Native) || It->GetParentActor() ||
+            It->ActorHasTag(TEXT("SoftBakeSkip"))) continue;
+        if (auto* Light = Cast<ULightComponentBase>(It->GetRootComponent()))
+        {
+            if (!Light->IsVisible()) continue;
+            Light->Modify();
+            Light->SetVisibility(false);
+            ++Disabled;
+        }
+    }
+    return Disabled;
+}
+
 static FString Run(bool Analyze, int32 Size, bool Interactive, bool Direct = false, bool Lumen = false)
 {
     if (!GEditor || GEditor->PlayWorld) return TEXT("Arrêtez le mode jeu avant de lancer Soft Baking.\nStop PIE before running Soft Baking.");
@@ -235,24 +255,23 @@ static FString Run(bool Analyze, int32 Size, bool Interactive, bool Direct = fal
     }
     W->SendAllEndOfFrameUpdates();
     FlushRenderingCommands();
+    for (const auto& Pair : Pending)
+    {
+        for (int32 Slot = 0; Slot < Pair.Key->GetNumMaterials(); ++Slot)
+            if (Pair.Key->GetMaterial(Slot) != Pair.Value)
+                return TEXT("Affectation incomplète. Copie non finalisée.\nIncomplete assignment. Output not finalized.");
+    }
     const int32 Remaining = LightingDependencies(W);
     const bool Locked = Remaining > 0 || Pending.Num() != Count || Pending.Num() != Meshes.Num();
+    int32 Disabled = 0;
     if (!Locked && Pending.Num() && Interactive && FMessageDialog::Open(EAppMsgType::YesNo, FText::FromString(
         FString::Printf(TEXT("%d/%d candidats convertis. Désactiver les lumières natives dans la copie ? Aucun matériau éclairé détecté. Les objets dynamiques ou créés en jeu peuvent encore en avoir besoin.\n\nConverted %d/%d candidates. Disable native light actors in the copy? No lit material slots detected. Dynamic or spawned objects may still need lights."), Pending.Num(), Meshes.Num(), Pending.Num(), Meshes.Num()))) == EAppReturnType::Yes)
     {
-        for (TActorIterator<AActor> It(W); It; ++It)
-        {
-            if (!It->GetClass()->HasAnyClassFlags(CLASS_Native) || It->GetParentActor() ||
-                It->ActorHasTag(TEXT("SoftBakeSkip"))) continue;
-            if (auto* Light = Cast<ULightComponentBase>(It->GetRootComponent()))
-            {
-                Light->Modify();
-                Light->SetVisibility(false);
-            }
-        }
+        Disabled = DisableNativeLights(W, Locked);
     }
     if (!FEditorFileUtils::SaveMap(W, File)) return TEXT("Échec de l’enregistrement final. Vérifiez la copie ouverte.\nFinal save failed. Inspect the open copy.");
     Audit += FString::Printf(TEXT("Convertis / Converted %d/%d | Protection / Guard %d\n"), Pending.Num(), Meshes.Num(), int32(Locked));
+    Audit += FString::Printf(TEXT("Lumières désactivées / Lights disabled %d\n"), Disabled);
     if (!FFileHelper::SaveStringToFile(Audit, *(Destination / TEXT("report.txt")), FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
         UE_LOG(LogTemp, Warning, TEXT("Rapport non écrit / Report write failed: %s"), *Destination);
     const FString Notice = Locked ? FString::Printf(
@@ -385,7 +404,38 @@ bool FSoftBakingSmoke::RunTest(const FString&)
     }
     TestTrue(TEXT("Lighting guard for excluded cube"), SoftBake::LightingDependencies(W) > 0);
     TestTrue(TEXT("Separate persisted meshes and skip tag"), Lit == 1 && Unlit == 1);
-    return true;
+    TestTrue(TEXT("Exclusion protégée / Exclusion protected"), SoftBake::DisableNativeLights(W, false) == 0);
+
+    // Independent positive control. Never change the source or the persisted hybrid copy.
+    W = FAutomationEditorCommonUtils::CreateNewMap();
+    if (!W) return false;
+    auto* Single = W->SpawnActor<AStaticMeshActor>();
+    auto* Sun = W->SpawnActor<ADirectionalLight>();
+    auto* Protected = W->SpawnActor<ADirectionalLight>();
+    auto* Shape = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
+    if (!Single || !Shape || !Sun || !Protected) return false;
+    Protected->Tags.Add(TEXT("SoftBakeSkip"));
+    Single->GetStaticMeshComponent()->SetStaticMesh(Shape);
+    FAssetCompilingManager::Get().FinishAllCompilation();
+    const FString CleanFile = FPackageName::LongPackageNameToFilename(Root + TEXT("_Full"), TEXT(".umap"));
+    if (!FEditorFileUtils::SaveMap(W, CleanFile)) return false;
+    const auto CleanHash = FMD5Hash::HashFile(*CleanFile);
+    const FString Full = SoftBake::Run(false, 256, false);
+    if (!TestTrue(TEXT("Conversion complète / Complete bake"), Full.StartsWith(TEXT("Baked 1/1")) && !Full.Contains(TEXT("Lights kept")))) return false;
+    W = GEditor->GetEditorWorldContext().World();
+    if (!TestTrue(TEXT("Une lumière désactivée / One light disabled"), SoftBake::DisableNativeLights(W, false) == 1)) return false;
+    const FString CopyFile = FPackageName::LongPackageNameToFilename(W->GetOutermost()->GetName(), TEXT(".umap"));
+    if (CopyFile == CleanFile || !FEditorFileUtils::SaveMap(W, CopyFile) ||
+        !FEditorFileUtils::LoadMap(CleanFile, false, false) || !FEditorFileUtils::LoadMap(CopyFile, false, false)) return false;
+    W = GEditor->GetEditorWorldContext().World();
+    int32 CheckedLights = 0;
+    for (TActorIterator<ADirectionalLight> It(W); It; ++It)
+    {
+        ++CheckedLights;
+        TestTrue(TEXT("État des lumières / Light visibility"), It->GetRootComponent()->IsVisible() == It->ActorHasTag(TEXT("SoftBakeSkip")));
+    }
+    TestTrue(TEXT("Original intact / Source intact"), CleanHash.IsValid() && CleanHash == FMD5Hash::HashFile(*CleanFile));
+    return CheckedLights == 2;
 }
 #endif
 

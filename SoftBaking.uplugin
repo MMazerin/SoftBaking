@@ -1,13 +1,13 @@
 {
     "FileVersion": 3,
-    "Version": 6,
-    "VersionName": "0.6.0-beta.1",
+    "Version": 7,
+    "VersionName": "1.0.0",
     "FriendlyName": "Soft Baking",
     "Description": "Sauvegarde le niveau et convertit les surfaces statiques en assets Unlit séparés. / Back up a level and bake static surfaces into individual unlit assets.",
     "Category": "Rendering",
     "CreatedBy": "MMazerin",
     "CanContainContent": false,
-    "IsBetaVersion": true,
+    "IsBetaVersion": false,
     "Modules": [
         { "Name": "SoftBaking", "Type": "Editor", "LoadingPhase": "PostEngineInit" }
     ]

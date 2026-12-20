@@ -1,16 +1,32 @@
 # Soft Baking
 
-Français · [English](README.md#english) | Unreal Engine 5 · Éditeur · **0.6.0-beta.1**
+Français · [English](README.md#english) | Unreal Engine 5 · Éditeur · **1.0.0**
 
 Transformez les surfaces statiques opaques en matériaux Unlit dans une nouvelle carte. Les objets restent séparés et conservent leurs transformations, leur hiérarchie et leurs collisions. Chaque acteur converti reçoit une texture HDR et un matériau qui remplace localement ses matériaux d’origine. Les assets générés fonctionnent sans module Soft Baking à l’exécution.
 
-## Bêta 1 · périmètre et contrôles
+## Version stable · périmètre et contrôles
 
-Cette bêta concerne les cartes autonomes Win64 avec Static Mesh Actors opaques. Le mode par captures standard est le point de départ. UV Direct et Lumen GI restent expérimentaux. La bêta ne garantit ni un gain de FPS ni un rendu identique au viewport.
+La version stable couvre les cartes autonomes Win64 avec Static Mesh Actors opaques. Le mode par captures standard est le point de départ. UV Direct et Lumen GI restent expérimentaux. Le plugin ne garantit ni un gain de FPS ni un rendu identique au viewport.
 
 La sauvegarde revérifie les fichiers source après la copie. Le plugin attend la compilation des shaders avant les captures et l’affectation des matériaux. Une texture entièrement noire ou contenant une valeur HDR non finie est refusée. Le mesh conserve son matériau et les lumières restent actives. Un objet volontairement noir peut donc être écarté.
 
-Après enregistrement de la carte, consultez `report.txt` à côté de `verified.txt` dans le dossier de sauvegarde. Il associe chaque candidat à son matériau ou à un motif de refus. `Guard 1` indique une extinction bloquée. `Guard 0` indique que le choix est disponible, sans préciser la réponse donnée. Les acteurs hors sélection ne figurent pas dans ce rapport. Après une interruption, utilisez la carte source et vérifiez les assets partiels avant de relancer.
+Après enregistrement de la carte, consultez `report.txt` à côté de `verified.txt` dans le dossier de sauvegarde. Il associe chaque candidat à son matériau ou à un motif de refus. `Guard 1` indique une extinction bloquée. `Guard 0` indique que la protection initiale autorisait le choix. La ligne `Lumières désactivées` donne le nombre de lumières effectivement désactivées après revérification des matériaux. Une affectation incomplète empêche la finalisation de la copie. Les acteurs hors sélection ne figurent pas dans ce rapport. Après une interruption, utilisez la carte source et vérifiez les assets partiels avant de relancer.
+
+### Performances en jeu · ArchVis avec Lumen
+
+**Aucun gain reproductible démontré.** Les plages de FPS se recouvrent largement et les trois variantes restent autour de 497 appels de rendu. Les deux modes convertissent 24 des 46 candidats à 512 px. Les exclusions imposent de garder les lumières. Ne désactivez pas Lumen globalement sur cette base.
+
+| Variante / Variant | FPS méd. / median | Min–max | P95 ms | GPU ms |
+|---|---:|---:|---:|---:|
+| A · Original | 158.02 | 98.02–181.09 | 8.03 | 4.65 |
+| B · Capture | 143.78 | 113.37–170.46 | 10.84 | 5.14 |
+| C · Lumen GI | 177.76 | 99.36–189.76 | 7.08 | 4.38 |
+
+UE 5.9.0, Windows, i9-14900K et RTX 5070 Ti, DX12 SM6, Lumen logiciel, GI Épique, 1080p à 100 %, VSync désactivée. Jeu hors écran via `UnrealEditor -game` Development. La version Shipping reste à tester. Copie du SampleLevel ArchVis avec GameMode natif et départ commun en raison de Blueprints CollaborativeViewer manquants. Les 174 acteurs de mesh natifs ont été réglés en statique et le terrain exclu.
+
+Neuf lancements (ABC, CBA, BAC), 600 images de chauffe puis trois boucles identiques de 600 images. Médianes des trois lancements pour chaque colonne hors plage. FPS = 1 000 / temps moyen en ms. P95 mesure le temps sous lequel se situent 95 % des images. GPU indique le temps GPU moyen par lancement, toutes passes comprises. La caméra ne sert qu’au test.
+
+Sur la vue à l’image 450, l’erreur absolue moyenne RVB médiane sur 255 atteint 14,45 en capture standard et 7,29 avec Lumen GI. Les dalles s’assombrissent en mode standard. Une seule vue ne suffit pas pour juger toute la scène.
 
 ### Contrôle du plateau · bêta 1
 
@@ -91,7 +107,7 @@ La méthode peut figer des reflets, perdre de la lumière indirecte et créer de
 
 ## Versions testées
 
-Compilation Win64 Development Editor et test des deux cubes réussis sous UE 5.0.3, 5.1.1, 5.2.1, 5.3.2, 5.4.4, 5.5.4, 5.6.1, 5.7.4, 5.8.4, 5.9.0. Pour les versions 5.0, 5.1 et 5.3 à 5.7, les plugins tiers en conflit ont été exclus de l’environnement de compilation. Sous 5.1, le test a réussi puis l’hôte sans interface a dû être fermé séparément. Les performances en production restent à mesurer.
+Compilation Win64 Development Editor et test des deux cubes réussis sous UE 5.0.3, 5.1.1, 5.2.1, 5.3.2, 5.4.4, 5.5.4, 5.6.1, 5.7.4, 5.8.4, 5.9.0. Pour les versions 5.0, 5.1 et 5.3 à 5.7, les plugins tiers en conflit ont été exclus de l’environnement de compilation. Sous 5.1, le test a réussi puis l’hôte sans interface a dû être fermé séparément. Le test vérifie aussi le rechargement après extinction sur une carte entièrement convertie et la préservation d’une lumière exclue.
 
 ## Vérification
 
@@ -121,17 +137,33 @@ Sur la même copie ArchVis à 512 px, UV Direct convertit 20 objets sur 46. Un o
 
 # English
 
-[Français](README.fr.md) · English | Unreal Engine 5 · Editor · **0.6.0-beta.1**
+[Français](README.fr.md) · English | Unreal Engine 5 · Editor · **1.0.0**
 
 Turn opaque static props into individual Unlit surfaces in a new level. The source meshes, transforms, hierarchy, collisions and material assets stay shared. Each converted actor receives a separate HDR texture and a material override. No runtime plugin is required by these generated assets.
 
-## Beta 1 · scope and checks
+## Stable release · scope and checks
 
-This beta covers standalone Win64 maps with opaque Static Mesh Actors. Start with standard captures. UV Direct and Lumen GI remain experimental. The beta guarantees neither a frame rate gain nor an exact viewport match.
+The stable release covers standalone Win64 maps with opaque Static Mesh Actors. Start with standard captures. UV Direct and Lumen GI remain experimental. The plugin guarantees neither a frame rate gain nor an exact viewport match.
 
 Backup checks the source files again after copying. The plugin waits for shader compilation before capturing and assigning materials. It rejects completely black textures and non-finite HDR values. The mesh keeps its material and lights stay on. Intentionally black objects may therefore be skipped.
 
-After saving the map, open `report.txt` beside `verified.txt` in the backup directory. It lists each candidate with its material or rejection reason. `Guard 1` means light shutdown was blocked. `Guard 0` means the choice was available and does not record the answer. Actors outside the candidate list are omitted. After interruption, return to the source map and inspect partial assets before retrying.
+After saving the map, open `report.txt` beside `verified.txt` in the backup directory. It lists each candidate with its material or rejection reason. `Guard 1` means light shutdown was blocked. `Guard 0` means the initial check allowed the choice. The `Lights disabled` line counts actual changes after rechecking materials. Incomplete assignments prevent finalizing the copy. Actors outside the candidate list are omitted. After interruption, return to the source map and inspect partial assets before retrying.
+
+### Game performance · ArchVis with Lumen
+
+**No reproducible speedup demonstrated.** FPS ranges overlap substantially and all variants stay near 497 draw calls. Both modes convert 24 of 46 candidates at 512 px. Exclusions require keeping lights on. These results do not justify disabling Lumen globally.
+
+| Variante / Variant | FPS méd. / median | Min–max | P95 ms | GPU ms |
+|---|---:|---:|---:|---:|
+| A · Original | 158.02 | 98.02–181.09 | 8.03 | 4.65 |
+| B · Capture | 143.78 | 113.37–170.46 | 10.84 | 5.14 |
+| C · Lumen GI | 177.76 | 99.36–189.76 | 7.08 | 4.38 |
+
+UE 5.9.0, Windows, i9-14900K and RTX 5070 Ti, DX12 SM6, software Lumen, Epic GI, 1080p at 100%, VSync off. Offscreen Development game via `UnrealEditor -game`. Shipping remains untested. ArchVis SampleLevel copy with native GameMode and shared start because CollaborativeViewer Blueprints were missing. All 174 native mesh actors were set to static and terrain was excluded.
+
+Nine launches (ABC, CBA, BAC), 600 warm-up frames followed by three identical 600-frame loops. Each column except range reports the median of three launches. FPS = 1,000 / mean frame time in ms. P95 is the time within which 95% of frames completed. GPU measures mean GPU time per launch across all passes. The camera path is only used for testing.
+
+At frame 450, median mean absolute RGB error out of 255 was 14.45 for standard capture and 7.29 for Lumen GI. Standard capture darkens the paving. A single view cannot assess the whole scene.
 
 ### Stage verification · beta 1
 
@@ -212,7 +244,7 @@ This approximation can freeze reflections, miss indirect lighting or produce sea
 
 ## Tested builds
 
-The Win64 Development Editor build and the two-cube conversion test passed on UE 5.0.3, 5.1.1, 5.2.1, 5.3.2, 5.4.4, 5.5.4, 5.6.1, 5.7.4, 5.8.4, 5.9.0. For 5.0, 5.1 and 5.3–5.7 the build environment excluded conflicting third-party plugins. The 5.1 test reported success but the unattended host had to be closed separately. Production performance has not been measured.
+The Win64 Development Editor build and the two-cube conversion test passed on UE 5.0.3, 5.1.1, 5.2.1, 5.3.2, 5.4.4, 5.5.4, 5.6.1, 5.7.4, 5.8.4, 5.9.0. For 5.0, 5.1 and 5.3–5.7 the build environment excluded conflicting third-party plugins. The 5.1 test reported success but the unattended host had to be closed separately. The test also checks that light shutdown persists on a fully converted map and that an excluded light stays on.
 
 ## Verification
 
