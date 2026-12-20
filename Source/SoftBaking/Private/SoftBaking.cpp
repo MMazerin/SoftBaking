@@ -27,6 +27,14 @@
 #include "AssetCompilingManager.h"
 #include "Components/LightComponentBase.h"
 
+#if ENGINE_MINOR_VERSION >= 9
+#include "Materials/MaterialExpressionCustom.h"
+#include "Materials/MaterialExpressionConstant3Vector.h"
+#include "Materials/MaterialExpressionReflectionVectorWS.h"
+#include "Materials/MaterialExpressionFresnel.h"
+#include "Materials/MaterialExpressionPixelNormalWS.h"
+#endif
+
 namespace SoftBake
 {
 struct FDirectScene;
@@ -50,8 +58,12 @@ static bool SaveAsset(UObject* Asset)
     return UPackage::SavePackage(P, Asset, *File, Args);
 }
 
+#if ENGINE_MINOR_VERSION >= 9
+#include "Proxies.inl"
+#endif
+
 static UMaterial* WriteSurface(const FString& Base, int32 Channel, int32 Size,
-    const TArray<FFloat16Color>& Pixels)
+    const TArray<FFloat16Color>& Pixels, UMaterial* Ground)
 {
     const EObjectFlags Flags = RF_Public | RF_Standalone | RF_Transactional;
     UTexture2D* T = NewObject<UTexture2D>(CreatePackage(*(Base + TEXT("_HDR"))),
@@ -61,7 +73,10 @@ static UMaterial* WriteSurface(const FString& Base, int32 Channel, int32 Size,
     T->CompressionSettings = TC_HDR_Compressed;
     T->PostEditChange();
     if (!SaveAsset(T)) return nullptr;
-    UMaterial* M = NewObject<UMaterial>(CreatePackage(*Base), *FPackageName::GetShortName(Base), Flags);
+    UMaterial* M = Ground ? DuplicateObject<UMaterial>(Ground, CreatePackage(*Base), *FPackageName::GetShortName(Base))
+        : NewObject<UMaterial>(CreatePackage(*Base), *FPackageName::GetShortName(Base), Flags);
+    if (!M) return nullptr;
+    M->SetFlags(Flags);
     M->SetShadingModel(MSM_Unlit);
     auto* Sample = Cast<UMaterialExpressionTextureSample>(
         UMaterialEditingLibrary::CreateMaterialExpression(M, UMaterialExpressionTextureSample::StaticClass(), -400, 0));
@@ -69,6 +84,22 @@ static UMaterial* WriteSurface(const FString& Base, int32 Channel, int32 Size,
     Sample->Texture = T;
     Sample->ConstCoordinate = Channel;
     Sample->SamplerType = SAMPLERTYPE_LinearColor;
+#if ENGINE_MINOR_VERSION >= 9
+    if (Ground)
+    {
+        auto* E = Node<UMaterialExpressionCustom>(M, -200, 200);
+        if (!E) return nullptr;
+        E->Inputs.Reset();
+        E->OutputType = CMOT_Float3;
+        if (!BaseInput(M, E)) return nullptr;
+        Input(E, TEXT("VisibilityMask"), Sample);
+        E->Code = TEXT("return Albedo.rgb * VisibilityMask.r * 2.36;");
+        auto& Emission = M->GetEditorOnlyData()->EmissiveColor;
+        Emission.UseConstant = false;
+        Emission.Connect(0, E);
+    }
+    else
+#endif
     if (!UMaterialEditingLibrary::ConnectMaterialProperty(Sample, TEXT("RGB"), MP_EmissiveColor)) return nullptr;
     M->PostEditChange();
     return SaveAsset(M) ? M : nullptr;
@@ -245,11 +276,27 @@ static FString Run(bool Analyze, int32 Size, bool Interactive, bool Direct = fal
     {
         if (Progress.ShouldCancel()) return TEXT("Annulé avant affectation. Des assets partiels peuvent subsister.\nCancelled before assignment. Partial assets may remain.");
         Progress.EnterProgressFrame(1, FText::FromString(C->GetOwner()->GetActorLabel()));
+        UMaterial* Ground = nullptr;
+#if ENGINE_MINOR_VERSION >= 9
+        if (Offline && C->GetOwner()->ActorHasTag(TEXT("SoftBakeGround")))
+        {
+            Ground = Cast<UMaterial>(C->GetMaterial(0));
+            bool Uniform = Ground && !Ground->bUseMaterialAttributes;
+            for (int32 Slot = 1; Slot < C->GetNumMaterials(); ++Slot)
+                if (C->GetMaterial(Slot) != Ground) Uniform = false;
+            if (!Ground || !Uniform || (!Ground->GetEditorOnlyData()->BaseColor.Expression && !Ground->GetEditorOnlyData()->BaseColor.UseConstant))
+            {
+                Audit += TEXT("Sol incompatible / Unsupported ground\n");
+                continue;
+            }
+        }
+#endif
+        const int32 Resolution = Ground ? 1024 : Size;
         TArray<FFloat16Color> Pixels;
         FString Reason;
         int32 Channel = C->GetStaticMesh()->GetLightMapCoordinateIndex();
         int32 Estimated = 0;
-        bool Ready = Capture(C, Meshes, Size, Pixels, Reason, Scene.Get(), Lumen, Offline, Channel, Estimated);
+        bool Ready = Capture(C, Meshes, Resolution, Pixels, Reason, Scene.Get(), Lumen, Offline, Channel, Estimated);
         UStaticMesh* Original = C->GetStaticMesh();
         if (!Ready && Offline && Reason.Contains(TEXT("invalid or overlapping UVs")))
         {
@@ -259,7 +306,7 @@ static FString Run(bool Analyze, int32 Size, bool Interactive, bool Direct = fal
                 W->SendAllEndOfFrameUpdates();
                 FlushRenderingCommands();
                 Channel = Repacked->GetLightMapCoordinateIndex();
-                Ready = Capture(C, Meshes, Size, Pixels, Reason, nullptr, Lumen, true, Channel, Estimated);
+                Ready = Capture(C, Meshes, Resolution, Pixels, Reason, nullptr, Lumen, true, Channel, Estimated);
             }
         }
         if (Ready)
@@ -291,7 +338,7 @@ static FString Run(bool Analyze, int32 Size, bool Interactive, bool Direct = fal
             Audit += FString::Printf(TEXT("UV régénérés / Repacked UVs %s\n"), *C->GetStaticMesh()->GetPathName());
         }
         UMaterial* M = WriteSurface(Folder / FString::Printf(TEXT("M_%05d"), ++Index),
-            Channel, Size, Pixels);
+            Channel, Resolution, Pixels, Ground);
         if (!M) return TEXT("Échec de l’enregistrement des assets. Copie partielle conservée.\nAsset save failed. Partial output retained.");
         Audit += FString::Printf(TEXT("Prêt / Ready %s | %s\n"), *C->GetOwner()->GetName(), *M->GetPathName());
         if (Offline) Audit += FString::Printf(TEXT("UV %d | Texels estimés / Estimated texels %d\n"), Channel, Estimated);
@@ -315,6 +362,14 @@ static FString Run(bool Analyze, int32 Size, bool Interactive, bool Direct = fal
             if (Pair.Key->GetMaterial(Slot) != Pair.Value)
                 return TEXT("Affectation incomplète. Copie non finalisée.\nIncomplete assignment. Output not finalized.");
     }
+#if ENGINE_MINOR_VERSION >= 9
+    if (Offline && Pending.Num())
+    {
+        ApplyProxies(W, Folder, Audit);
+        FAssetCompilingManager::Get().FinishAllCompilation();
+        if (GShaderCompilingManager) GShaderCompilingManager->FinishAllCompilation();
+    }
+#endif
     const int32 Remaining = LightingDependencies(W);
     const bool Locked = Remaining > 0 || Pending.Num() != Count || Pending.Num() != Meshes.Num();
     int32 Disabled = 0;
@@ -380,7 +435,7 @@ public:
             const bool Direct = Option < 0;
             const FString Title = Offline ? TEXT("Copie sans éclairage en jeu / Lighting-free game copy (512 px, expérimental / experimental)") : Lumen ? TEXT("Sauvegarde + Lumen GI / Backup + Lumen GI (512 px, alpha)") : Direct ? FString::Printf(TEXT("Sauvegarde + UV Direct expérimental / Backup + UV Direct (experimental, %d px)"), Size) : Size ? FString::Printf(TEXT("Sauvegarde + Bake / Backup + Bake (%d px)"), Size) : TEXT("Analyser le niveau / Analyze level");
             Section.AddMenuEntry(*FString::Printf(TEXT("SoftBake%d"), Option), FText::FromString(Title),
-                FText::FromString(Lumen ? TEXT("Capture des rebonds diffus, sans reflets Lumen / Capture diffuse bounces without Lumen reflections") : Direct ? TEXT("Éclairage diffus direct sans capture. Sans Lumen ni reflets. / Direct diffuse lighting without captures. No Lumen or reflections.") : TEXT("Maillages statiques / Static meshes")), FSlateIcon(),
+                FText::FromString(Offline ? TEXT("UE 5.9+ : tags acteurs SoftBakeGround (sol), SoftBakeFoliage (feuillage) et SoftBakeGlass (verre). / UE 5.9+ actor tags SoftBakeGround (ground), SoftBakeFoliage (foliage) and SoftBakeGlass (glass).") : Lumen ? TEXT("Capture des rebonds diffus, sans reflets Lumen / Capture diffuse bounces without Lumen reflections") : Direct ? TEXT("Éclairage diffus direct sans capture. Sans Lumen ni reflets. / Direct diffuse lighting without captures. No Lumen or reflections.") : TEXT("Maillages statiques / Static meshes")), FSlateIcon(),
                 FUIAction(FExecuteAction::CreateLambda([Size, Direct, Lumen, Offline] {
                     FMessageDialog::Open(EAppMsgType::Ok, FText::FromString(SoftBake::Run(!Size, Size, true, Direct, Lumen, Offline)));
                 })));

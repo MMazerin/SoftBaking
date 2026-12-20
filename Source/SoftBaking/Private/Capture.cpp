@@ -150,6 +150,81 @@ static bool Enclosed(UStaticMeshComponent* Mesh, const TArray<UStaticMeshCompone
     return false;
 }
 
+#if ENGINE_MINOR_VERSION >= 9
+// Static visibility from the dominant sun. No depth map is used in game.
+static FVector SunDirection(UWorld* W)
+{
+    FVector Direction = FVector::ZeroVector;
+    float Best = 0;
+    for (TActorIterator<AActor> It(W); It; ++It)
+    {
+        TInlineComponentArray<UDirectionalLightComponent*> Lights;
+        It->GetComponents(Lights);
+        for (auto* L : Lights)
+            if (L->IsVisible() && L->CastShadows && L->Intensity > Best && L->GetForwardVector().Z < -.01)
+            {
+                Direction = L->GetForwardVector();
+                Best = L->Intensity;
+            }
+    }
+    return Direction;
+}
+
+static bool GroundVisibility(UStaticMeshComponent* Mesh, int32 Size,
+    const TArray<FSample>& Samples, TArray<FFloat16Color>& Pixels, FString& Reason)
+{
+    Reason = TEXT("Soleil ou profondeur indisponible / Missing sun or depth");
+    const FVector Ray = SunDirection(Mesh->GetWorld());
+    if (Ray.IsNearlyZero()) return false;
+    const int32 Width = Size * 2;
+    const double R = FMath::Max(10., double(Mesh->Bounds.SphereRadius));
+    const FVector Eye = Mesh->Bounds.Origin - Ray * (R * 32.);
+    const FQuat Rotation = Ray.Rotation().Quaternion();
+    const double Focal = .5 * Width * 30.;
+    TStrongObjectPtr<UTextureRenderTarget2D> Target(NewObject<UTextureRenderTarget2D>());
+    Target->InitCustomFormat(Width, Width, PF_A32B32G32R32F, true);
+    Target->UpdateResourceImmediate(true);
+    auto* Camera = NewObject<USceneCaptureComponent2D>(GetTransientPackage(), NAME_None, RF_Transient);
+    Camera->bCaptureEveryFrame = false;
+    Camera->bCaptureOnMovement = false;
+    Camera->CaptureSource = SCS_SceneDepth;
+    Camera->TextureTarget = Target.Get();
+    Camera->FOVAngle = FMath::RadiansToDegrees(2. * FMath::Atan(1. / 30.));
+    Camera->SetWorldLocationAndRotation(Eye, Rotation);
+    Camera->RegisterComponentWithWorld(Mesh->GetWorld());
+    ON_SCOPE_EXIT { Camera->DestroyComponent(); };
+    Camera->CaptureScene();
+    TArray<FLinearColor> Frame;
+    if (!Target->GameThread_GetRenderTargetResource()->ReadLinearColorPixels(Frame,
+        FReadSurfaceDataFlags(RCM_MinMax)) || Frame.Num() != Width * Width) return false;
+    Pixels.SetNumZeroed(Samples.Num());
+    int32 Blocked = 0, Seen = 0;
+    for (int32 I = 0; I < Samples.Num(); ++I)
+    {
+        const auto& S = Samples[I];
+        if (S.Score < 0) continue;
+        const FVector P = Rotation.UnrotateVector(S.Point - Eye);
+        const int32 X = FMath::FloorToInt(Width * .5 + Focal * P.Y / P.X);
+        const int32 Y = FMath::FloorToInt(Width * .5 - Focal * P.Z / P.X);
+        if (X < 1 || Y < 1 || X >= Width - 1 || Y >= Width - 1) return false;
+        const double Bias = 2.5 * P.X / (Focal * FMath::Max(.15, FMath::Abs(S.Normal | Ray)));
+        int32 Occlusion = 0;
+        for (int32 V = -1; V <= 1; ++V)
+        for (int32 U = -1; U <= 1; ++U)
+        {
+            const float D = Frame[(Y + V) * Width + X + U].R;
+            if (D > 0 && D < P.X - Bias) ++Occlusion;
+        }
+        if (Occlusion >= 5) ++Blocked;
+        ++Seen;
+        const float Shade = 1.f - .82f * Occlusion / 9.f;
+        Pixels[I] = FFloat16Color(FLinearColor(Shade, Shade, Shade, 1));
+    }
+    UE_LOG(LogTemp, Display, TEXT("Ombres au sol / Ground shadows %d/%d"), Blocked, Seen);
+    return Seen > 0 && Blocked < Seen;
+}
+#endif
+
 bool Capture(UStaticMeshComponent* Mesh, const TArray<UStaticMeshComponent*>& Scene,
     int32 Size, TArray<FFloat16Color>& Pixels, FString& Reason, FDirectScene* Direct, bool Lumen,
     bool Recover, int32& Channel, int32& Estimated)
@@ -177,6 +252,14 @@ bool Capture(UStaticMeshComponent* Mesh, const TArray<UStaticMeshComponent*>& Sc
 
     int32 Valid = 0;
     for (const auto& S : Samples) if (S.Score == 0) ++Valid;
+#if ENGINE_MINOR_VERSION >= 9
+    if (Recover && Mesh->GetOwner()->ActorHasTag(TEXT("SoftBakeGround")))
+    {
+        if (!GroundVisibility(Mesh, Size, Samples, Pixels, Reason)) return false;
+        for (auto& S : Samples) if (S.Score == 0) S.Score = 1;
+    }
+    else
+#endif
     if (Direct)
     {
         if (!Direct->Shade(Mesh, Size, Samples, Pixels, Reason)) return false;

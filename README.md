@@ -1,10 +1,34 @@
 # Soft Baking
 
-Français · [English](README.md#english) | Unreal Engine 5 · Éditeur · **1.1.0-preview.1**
+Français · [English](README.md#english) | Unreal Engine 5 · Éditeur · **1.1.0-preview.2**
 
 Transformez les surfaces statiques opaques en matériaux Unlit dans une nouvelle carte. Les objets restent séparés et conservent leurs transformations, leur hiérarchie et leurs collisions. Chaque acteur converti reçoit une texture HDR et un matériau qui remplace localement ses matériaux d’origine. Les assets générés fonctionnent sans module Soft Baking à l’exécution.
 
-## Aperçu 1.1 · copie sans éclairage en jeu
+## 1.1 · aperçu 2, fidélité des copies sans éclairage
+
+Sur UE 5.9 Win64, ajoutez ces **tags d’acteur** aux Static Mesh Actors natifs et statiques avant d’enregistrer la scène. Utilisez un seul rôle par acteur. Lancez ensuite **Outils → Soft Baking → Copie sans éclairage en jeu**. Les réglages du projet restent inchangés. Conservez le module runtime. Les Blueprints et les acteurs marqués `SoftBakeSkip` restent exclus.
+
+| Tag | Effet et limites |
+|---|---|
+| `SoftBakeGround` | Pour un sol opaque utilisant le même matériau parent direct sur tous ses emplacements, avec couleur de base accessible et UV de lightmap. Le plugin projette la profondeur depuis la direction de la lumière directionnelle dominante dans un masque UV de 1 024 px. La teinte du sol est amplifiée. Les ombres sont fixes et ne suivent ni le vent ni les déplacements. |
+| `SoftBakeFoliage` | Duplique les matériaux parents opaques et masqués avec couleur de base accessible. Conserve la découpe des feuilles et module leur couleur selon la normale. Les instances de matériaux et les graphes à attributs groupés ne sont pas adaptés. |
+| `SoftBakeGlass` | Remplace les emplacements translucides par du verre Unlit générique avec teinte de ciel et opacité de Fresnel. Pas de reflet réel de l’environnement ni de réfraction physique. La réponse angulaire ne nécessite aucune caméra de bake. |
+
+Ces traitements sont expérimentaux. Vérifiez le rapport de conversion et l’aspect en jeu. Les lignes `Proxy` indiquent des emplacements de matériaux, pas des meshes supplémentaires. Les compteurs de lumières natives ne mesurent pas les drapeaux de rendu en jeu.
+
+### Comparaison Shipping · UE 5.9.0
+
+| Variante / Variant | FPS | P95 ms | GPU ms |
+|---|---:|---:|---:|
+| A · ArchVis + Lumen | 244.94 | 5.06 | 3.77 |
+| B · 1.1 P1 | 525.80 | 2.36 | 1.46 |
+| C · 1.1 P2 | 549.80 | 2.27 | 1.40 |
+
+Neuf lancements Windows Shipping hors écran sur la même copie adaptée d’ArchVis, i9-14900K, RTX 5070 Ti, DX12 SM6, 1080p à 100 %, VSync désactivée. La référence A utilise Lumen logiciel en qualité GI Épique. B et C désactivent l’éclairage, les ombres dynamiques, la GI et les reflets Lumen. Les quatre drapeaux sont contrôlés sur chaque image. Ordre ABC, CAB, BCA, 600 images de chauffe puis 1 800 images par lancement. Médianes des trois lancements par variante, FPS calculés avec la durée moyenne des trames, P95 des temps de trame et temps GPU moyen du RHI. Les écarts de FPS entre B et C restent modestes et leurs plages se recouvrent.
+
+Pour C, les tags ont été appliqués sur une copie de travail. Le terrain précédemment exclu et les allées sont des récepteurs d’ombres, trois arbres utilisent le mode feuillage et les vitrages le mode verre. 47 candidats opaques convertis sur 47 et 136 emplacements de matériaux adaptés. La médiane de l’erreur absolue moyenne RVB face à A passe de 33,98 à 17,13 sur 255 à l’image 450. Les ombres sont plus denses que la référence. Les feuilles s’améliorent peu. La façade vitrée passe de 18,25 à 16,78, mais une autre zone vitrée de 12,67 à 12,77. Ces mesures sur un cadrage fixe ne prédisent ni les autres angles ni la stabilité temporelle.
+
+## Aperçu 1.1 P1 · copie sans éclairage en jeu
 
 Sous **Outils → Soft Baking → Copie sans éclairage en jeu**, enregistrez d’abord la carte autonome et utilisez les prérequis Lumen GI ci-dessous. Acceptez l’avertissement uniquement si l’aspect des exclusions sans éclairage convient. Le plugin sauvegarde le niveau avant de créer la copie. Le bake à 512 px utilise Lumen GI indépendamment du trajet du joueur. Le mode standard conserve ses seuils et ses protections.
 
@@ -159,11 +183,35 @@ Sur la même copie ArchVis à 512 px, UV Direct convertit 20 objets sur 46. Un o
 
 # English
 
-[Français](README.fr.md) · English | Unreal Engine 5 · Editor · **1.1.0-preview.1**
+[Français](README.fr.md) · English | Unreal Engine 5 · Editor · **1.1.0-preview.2**
 
 Turn opaque static props into individual Unlit surfaces in a new level. The source meshes, transforms, hierarchy, collisions and material assets stay shared. Each converted actor receives a separate HDR texture and a material override. No runtime plugin is required by these generated assets.
 
-## 1.1 preview · lighting-free game copy
+## 1.1 · preview 2, visual fidelity in lighting-free copies
+
+On UE 5.9 Win64, add these **actor tags** to native static Static Mesh Actors before saving the scene. Use one role per actor. Then select **Tools → Soft Baking → Lighting-free game copy**. Project settings remain unchanged. Keep the runtime module enabled. Blueprints and actors marked `SoftBakeSkip` stay excluded.
+
+| Tag | Effect and limitations |
+|---|---|
+| `SoftBakeGround` | For opaque ground with the same direct parent material on all slots, accessible base color and lightmap UVs. The plugin projects depth along the dominant directional light into a 1,024 px UV mask. Ground color is boosted. Shadows stay fixed as objects move or wind animates leaves. |
+| `SoftBakeFoliage` | Duplicates opaque and masked parent materials with accessible base color. Keeps leaf cutouts and adjusts color using surface normals. Material instances and material attribute graphs are not adapted. |
+| `SoftBakeGlass` | Replaces translucent slots with generic Unlit glass using sky tint and Fresnel opacity. No actual environment reflections or physical refraction. Angular response requires no bake camera. |
+
+These treatments are experimental. Inspect the conversion report and in-game appearance. `Proxy` entries count material slots, not additional meshes. Native light counts do not measure in-game rendering flags.
+
+### Shipping comparison · UE 5.9.0
+
+| Variante / Variant | FPS | P95 ms | GPU ms |
+|---|---:|---:|---:|
+| A · ArchVis + Lumen | 244.94 | 5.06 | 3.77 |
+| B · 1.1 P1 | 525.80 | 2.36 | 1.46 |
+| C · 1.1 P2 | 549.80 | 2.27 | 1.40 |
+
+Nine offscreen Windows Shipping launches on the same adapted ArchVis copy, i9-14900K, RTX 5070 Ti, DX12 SM6, 1080p at 100%, VSync off. Reference A uses software Lumen with Epic GI. B and C disable lighting, dynamic shadows, Lumen GI and reflections. All four flags are checked every measured frame. Order ABC, CAB, BCA, 600 warm-up frames followed by 1,800 measured frames per launch. Medians of three launches per variant, FPS calculated from mean frame duration, P95 frame time and mean RHI GPU time. The FPS difference between B and C is modest and their ranges overlap.
+
+For C, tags were applied to a working copy. Previously excluded terrain and paving receive shadows, three trees use the foliage mode and glazing uses glass mode. All 47 opaque candidates converted and 136 material slots were adapted. Median mean absolute RGB error against A dropped from 33.98 to 17.13 out of 255 at frame 450. Shadows are denser than in the reference. Leaves improve slightly. Glass facade error drops from 18.25 to 16.78, while a second glazing region changes from 12.67 to 12.77. This single framing cannot predict other viewpoints or temporal stability.
+
+## 1.1 preview P1 · lighting-free game copy
 
 Save your standalone map and meet the Lumen GI prerequisites below. Choose **Tools → Soft Baking → Lighting-free game copy**. Accept the warning only if you can tolerate unlit exclusions. The plugin backs up the level before creating the copy. The 512 px bake uses Lumen GI independently of the player path. Standard mode retains its thresholds and safeguards.
 
