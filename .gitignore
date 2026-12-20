@@ -1,0 +1,12 @@
+Binaries/
+Intermediate/
+Local/
+Saved/
+.vs/
+*.pdb
+*.uasset
+*.umap
+*.uproject
+*.sln
+Packages/
+Config/FilterPlugin.ini

@@ -1,0 +1,151 @@
+#include "CoreMinimal.h"
+#include "Engine/StaticMesh.h"
+#include "StaticMeshResources.h"
+#include "Components/StaticMeshComponent.h"
+#include "Components/SceneCaptureComponent2D.h"
+#include "Engine/TextureRenderTarget2D.h"
+#include "Engine/World.h"
+#include "TextureResource.h"
+#include "Misc/ScopeExit.h"
+#include "UObject/StrongObjectPtr.h"
+
+namespace SoftBake
+{
+struct FSample
+{
+    FVector Point = FVector::ZeroVector;
+    FVector Normal = FVector::ZeroVector;
+    double Score = -1;
+};
+
+// LOD0 render vertices contain generated lightmap UVs as well as authored channels.
+static bool Rasterize(UStaticMeshComponent* Mesh, int32 Size, TArray<FSample>& Samples)
+{
+    const UStaticMesh* Asset = Mesh->GetStaticMesh();
+    const auto& LOD = Asset->GetRenderData()->LODResources[0];
+    const auto& VB = LOD.VertexBuffers;
+    const auto Indices = LOD.IndexBuffer.GetArrayView();
+    const int32 Channel = Asset->GetLightMapCoordinateIndex();
+    const FTransform Transform = Mesh->GetComponentTransform();
+    Samples.SetNum(Size * Size);
+    int32 Used = 0;
+    for (int32 I = 0; I + 2 < Indices.Num(); I += 3)
+    {
+        FVector P[3];
+        FVector2D T[3];
+        for (int32 J = 0; J < 3; ++J)
+        {
+            const uint32 V = Indices[I + J];
+            P[J] = Transform.TransformPosition(FVector(VB.PositionVertexBuffer.VertexPosition(V)));
+            T[J] = FVector2D(VB.StaticMeshVertexBuffer.GetVertexUV(V, Channel)) * Size;
+            if (T[J].ContainsNaN() || T[J].X < 0 || T[J].X > Size || T[J].Y < 0 || T[J].Y > Size)
+                return false;
+        }
+        const FVector2D A = T[1] - T[0], B = T[2] - T[0];
+        const double Det = A ^ B;
+        if (FMath::Abs(Det) < 1.e-9) continue;
+        const FVector N = ((P[1] - P[0]) ^ (P[2] - P[0])).GetSafeNormal();
+        const FVector2D Lo = FVector2D(FMath::Min3(T[0].X, T[1].X, T[2].X), FMath::Min3(T[0].Y, T[1].Y, T[2].Y));
+        const FVector2D Hi = FVector2D(FMath::Max3(T[0].X, T[1].X, T[2].X), FMath::Max3(T[0].Y, T[1].Y, T[2].Y));
+        for (int32 Y = int32(Lo.Y); Y < Hi.Y; ++Y)
+        for (int32 X = int32(Lo.X); X < Hi.X; ++X)
+        {
+            const FVector2D D = FVector2D(X + .5, Y + .5) - T[0];
+            const double U = (D ^ B) / Det, V = (A ^ D) / Det;
+            if (U < -1.e-7 || V < -1.e-7 || U + V > 1.0000001) continue;
+            FSample& S = Samples[Y * Size + X];
+            const FVector Q = P[0] + U * (P[1] - P[0]) + V * (P[2] - P[0]);
+            if (S.Score >= 0 && !Q.Equals(S.Point, .01)) return false;
+            if (S.Score < 0) ++Used;
+            S.Point = Q;
+            S.Normal = N;
+            S.Score = 0;
+        }
+    }
+    return Used > 0;
+}
+
+bool Capture(UStaticMeshComponent* Mesh, int32 Size, TArray<FFloat16Color>& Pixels)
+{
+    TArray<FSample> Samples;
+    if (!Rasterize(Mesh, Size, Samples)) return false;
+
+    const int32 Width = Size * 2;
+    TStrongObjectPtr<UTextureRenderTarget2D> Target(NewObject<UTextureRenderTarget2D>());
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 4
+    // Older render targets reject RGBA32f. Depth in alpha is in centimetres.
+    if (Mesh->Bounds.SphereRadius > 20000.) return false;
+    Target->InitCustomFormat(Width, Width, PF_FloatRGBA, true);
+#else
+    Target->InitCustomFormat(Width, Width, PF_A32B32G32R32F, true);
+#endif
+    Target->UpdateResourceImmediate(true);
+    USceneCaptureComponent2D* Camera = NewObject<USceneCaptureComponent2D>(
+        GetTransientPackage(), NAME_None, RF_Transient);
+    Camera->bCaptureEveryFrame = false;
+    Camera->bCaptureOnMovement = false;
+    Camera->CaptureSource = SCS_SceneColorSceneDepth;
+    Camera->TextureTarget = Target.Get();
+    Camera->FOVAngle = 60;
+    Camera->RegisterComponentWithWorld(Mesh->GetWorld());
+    ON_SCOPE_EXIT { Camera->DestroyComponent(); };
+    Pixels.SetNumZeroed(Size * Size);
+    const double Radius = FMath::Max(10., double(Mesh->Bounds.SphereRadius));
+    const double Focal = .5 * Width / FMath::Tan(PI / 6.);
+    for (const FVector Axis : {FVector::ForwardVector, FVector::RightVector, FVector::UpVector})
+    for (const int32 Sign : {-1, 1})
+    {
+        const FVector Forward = Axis * Sign;
+        const FVector Eye = Mesh->Bounds.Origin - Forward * (Radius * 2.25);
+        const FQuat Rotation = Forward.Rotation().Quaternion();
+        Camera->SetWorldLocationAndRotation(Eye, Rotation);
+        Camera->CaptureScene();
+        TArray<FLinearColor> Frame;
+        if (!Target->GameThread_GetRenderTargetResource()->ReadLinearColorPixels(
+                Frame, FReadSurfaceDataFlags(RCM_MinMax)) || Frame.Num() != Width * Width) return false;
+        for (int32 I = 0; I < Samples.Num(); ++I)
+        {
+            FSample& S = Samples[I];
+            if (S.Score < 0) continue;
+            const FVector Local = Rotation.UnrotateVector(S.Point - Eye);
+            const double Face = FMath::Abs(S.Normal | (S.Point - Eye).GetSafeNormal());
+            if (Face <= FMath::Max(.15, S.Score) || Local.X <= 0) continue;
+            const int32 X = FMath::FloorToInt(Width * .5 + Focal * Local.Y / Local.X);
+            const int32 Y = FMath::FloorToInt(Width * .5 - Focal * Local.Z / Local.X);
+            if (X < 0 || X >= Width || Y < 0 || Y >= Width) continue;
+            const FLinearColor C = Frame[Y * Width + X];
+            // Alpha stores linear view-space depth. Reject foreground occluders.
+            if (!FMath::IsFinite(C.A) || FMath::Abs(C.A - Local.X) > Local.X / (Focal * Face)) continue;
+            if (!FMath::IsFinite(C.R + C.G + C.B)) continue;
+            S.Score = Face;
+            Pixels[I] = FFloat16Color(FLinearColor(C.R, C.G, C.B, 1));
+        }
+    }
+
+    int32 Covered = 0, Missing = 0;
+    TArray<int32> Edge;
+    for (int32 I = 0; I < Samples.Num(); ++I)
+    {
+        if (Samples[I].Score > 0) { ++Covered; Edge.Add(I); }
+        else if (Samples[I].Score == 0) ++Missing;
+    }
+    if (!Covered || Missing * 100 > (Covered + Missing) * 5) return false;
+
+    // Dilate valid pixels into the UV padding. Reject larger unobserved holes.
+    for (int32 Pass = 0; Pass < 8; ++Pass)
+    {
+        TArray<int32> Next;
+        for (int32 I : Edge)
+        for (int32 J : {I - 1, I + 1, I - Size, I + Size})
+        {
+            if (!Samples.IsValidIndex(J) || FMath::Abs(J % Size - I % Size) > 1 || Samples[J].Score > 0) continue;
+            if (Samples[J].Score == 0) --Missing;
+            Samples[J].Score = 1;
+            Pixels[J] = Pixels[I];
+            Next.Add(J);
+        }
+        Edge = MoveTemp(Next);
+    }
+    return Missing == 0;
+}
+}
