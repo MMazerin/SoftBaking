@@ -16,7 +16,7 @@ struct FSample
     FVector Point = FVector::ZeroVector;
     FVector Normal = FVector::ZeroVector;
     double Score = -1;
-    bool Recovered = false;
+    uint8 Pass = 0;
 };
 
 // LOD0 render vertices contain generated lightmap UVs as well as authored channels.
@@ -135,6 +135,7 @@ bool Capture(UStaticMeshComponent* Mesh, const TArray<UStaticMeshComponent*>& Sc
         GetTransientPackage(), NAME_None, RF_Transient);
     Camera->bCaptureEveryFrame = false;
     Camera->bCaptureOnMovement = false;
+    Camera->ShowFlags.SetDynamicShadows(true);
     Camera->CaptureSource = SCS_SceneColorSceneDepth;
     Camera->TextureTarget = Target.Get();
     Camera->FOVAngle = 60;
@@ -146,12 +147,18 @@ bool Capture(UStaticMeshComponent* Mesh, const TArray<UStaticMeshComponent*>& Sc
     int32 Unresolved = 0;
     for (const FSample& S : Samples) if (S.Score == 0) ++Unresolved;
     const int32 Valid = Unresolved;
-    // Keep scene lighting wherever depth agrees. Only fill missing UV texels
-    // with an isolated render, which can lose shadows from other objects.
-    for (const bool Isolated : {false, true})
+    // Preserve the best axial sample. Try four diagonal pairs in the complete
+    // scene before isolation, so nearby geometry still casts shadows.
+    const FVector Axes[] = {FVector::ForwardVector, FVector::RightVector, FVector::UpVector};
+    const FVector Oblique[] = {
+        FVector(1,1,1).GetSafeNormal(), FVector(-1,1,1).GetSafeNormal(),
+        FVector(1,-1,1).GetSafeNormal(), FVector(-1,-1,1).GetSafeNormal()
+    };
+    for (uint8 Pass = 0; Pass < 3; ++Pass)
     {
         if (!Unresolved) break;
-        if (Isolated)
+        if (Pass == 1 && Unresolved * 1000 < Valid) continue;
+        if (Pass == 2)
         {
             if (Unresolved == Valid)
             {
@@ -161,7 +168,9 @@ bool Capture(UStaticMeshComponent* Mesh, const TArray<UStaticMeshComponent*>& Sc
             Camera->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
             Camera->ShowOnlyComponent(Mesh);
         }
-        for (const FVector Axis : {FVector::ForwardVector, FVector::RightVector, FVector::UpVector})
+        const TArrayView<const FVector> Directions = Pass == 1
+            ? TArrayView<const FVector>(Oblique) : TArrayView<const FVector>(Axes);
+        for (const FVector& Axis : Directions)
         for (const int32 Sign : {-1, 1})
         {
             const FVector Forward = Axis * Sign;
@@ -175,7 +184,7 @@ bool Capture(UStaticMeshComponent* Mesh, const TArray<UStaticMeshComponent*>& Sc
             for (int32 I = 0; I < Samples.Num(); ++I)
             {
                 FSample& S = Samples[I];
-                if (S.Score < 0 || (Isolated && S.Score > 0 && !S.Recovered)) continue;
+                if (S.Score < 0 || (S.Score > 0 && S.Pass != Pass)) continue;
                 const FVector Local = Rotation.UnrotateVector(S.Point - Eye);
                 const double Face = FMath::Abs(S.Normal | (S.Point - Eye).GetSafeNormal());
                 if (Face <= FMath::Max(.15, S.Score) || Local.X <= 0) continue;
@@ -188,7 +197,7 @@ bool Capture(UStaticMeshComponent* Mesh, const TArray<UStaticMeshComponent*>& Sc
                 if (!FMath::IsFinite(C.R + C.G + C.B)) continue;
                 if (S.Score == 0) --Unresolved;
                 S.Score = Face;
-                S.Recovered = Isolated;
+                S.Pass = Pass;
                 Pixels[I] = FFloat16Color(FLinearColor(C.R, C.G, C.B, 1));
             }
         }
@@ -220,10 +229,14 @@ bool Capture(UStaticMeshComponent* Mesh, const TArray<UStaticMeshComponent*>& Sc
         Edge = MoveTemp(Next);
     }
     if (Missing) return false;
-    int32 Recovered = 0;
-    for (const FSample& S : Samples) if (S.Recovered) ++Recovered;
-    UE_LOG(LogTemp, Display, TEXT("Soft Baking %s: %d scene, %d isolated, %d dilated UV texels"),
-        *Mesh->GetOwner()->GetActorLabel(), Covered - Recovered, Recovered, Valid - Covered);
+    int32 Extra = 0, Isolated = 0;
+    for (const FSample& S : Samples)
+    {
+        if (S.Pass == 1) ++Extra;
+        if (S.Pass == 2) ++Isolated;
+    }
+    UE_LOG(LogTemp, Display, TEXT("Soft Baking %s: %d scene, %d isolated, %d dilated UV texels (%d oblique)"),
+        *Mesh->GetOwner()->GetActorLabel(), Covered - Isolated, Isolated, Valid - Covered, Extra);
     return true;
 }
 }

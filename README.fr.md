@@ -1,6 +1,6 @@
 # Soft Baking
 
-Français · [English](README.md) | Unreal Engine 5 · Éditeur · **0.2.0 alpha**
+Français · [English](README.md) | Unreal Engine 5 · Éditeur · **0.3.0 alpha**
 
 Transformez les surfaces statiques opaques en matériaux Unlit dans une nouvelle carte. Les objets restent séparés et conservent leurs transformations, leur hiérarchie et leurs collisions. Chaque acteur converti reçoit une texture HDR et un matériau qui remplace localement ses matériaux d’origine. Les assets générés fonctionnent sans module Soft Baking à l’exécution.
 
@@ -33,7 +33,9 @@ Pour revenir en arrière, rouvrez la carte source. En cas de perte, fermez l’�
 
 ## Méthode et limites
 
-Le plugin parcourt les triangles du LOD0 dans le canal UV de lightmap existant. Six captures temporaires par objet fournissent la couleur HDR et la profondeur. Si des pixels UV manquent, une seconde passe isole le mesh et comble uniquement les trous. Elle préserve les échantillons de la première passe mais peut perdre certaines ombres portées. Le journal indique le nombre de pixels issus de chaque passe et du remplissage des bords. Le plugin ne consulte jamais les caméras du niveau ni le Sequencer.
+Le plugin parcourt les triangles du LOD0 dans le canal UV de lightmap existant. Six captures temporaires fournissent la couleur HDR et la profondeur. Si au moins 0,1 % des pixels UV valides manquent, huit vues obliques du décor complet tentent de les récupérer avec leurs ombres. Une dernière passe isole le mesh pour combler les trous restants. Elle peut perdre les ombres d’autres objets. Chaque passe préserve les pixels déjà obtenus. Le journal distingue la scène, l’isolation et la dilatation. Les pixels obliques sont inclus dans le total de la scène.
+
+En mode hybride, utilisez le tag `SoftBakeSkip` sur les grandes surfaces qui doivent recevoir des ombres dynamiques, par exemple une pelouse sous des arbres. Ces surfaces conservent leurs matériaux et le plugin garde les lumières actives. Les caméras du niveau et le Sequencer n’interviennent pas dans le bake.
 
 Le plugin teste le centre et les huit coins de la boîte englobante contre les autres meshes candidats plus grands en utilisant les angles solides signés. Cette estimation suppose des volumes fermés avec normales orientées vers l’extérieur. Le plugin écarte les objets sans couverture initiale, les UV hors limites, les chevauchements détectés, les objets avec plus de 5 % de pixels manquants après récupération ou des trous après huit passes de dilatation. UE 5.0 à 5.3 utilisent une profondeur 16 bits et écartent les objets dont la sphère englobante dépasse 200 m de rayon.
 
@@ -53,4 +55,10 @@ Sur un **HostProject** temporaire isolé généré par UAT, activez le plugin et
 
 Vérifiez le succès du test, une valeur HDR positive et un décompte de 1/1. Le test couvre aussi le refus d’une carte modifiée, le refus d’écraser une sauvegarde, l’intégrité du fichier source, un cube exclu et la réouverture des deux cartes.
 
-Sous UE 5.9, lancez `SoftBaking.StageLab` dans le même hôte temporaire pour le test de régression. Il enregistre des PNG dans Saved, recharge les trois résultats puis force temporairement l’extinction en mémoire pour comparaison. Sur un plateau synthétique de 17 objets séparés, 13 des 14 candidats ont été convertis à chaque résolution. Le cube enfermé a été écarté. Un Blueprint, un objet mobile et un objet marqué ont conservé leurs matériaux. La protection maintient les lumières. À 512 px, en forçant leur extinction, 9,79 % des pixels initialement non noirs sont presque noirs, contre 99,67 % en 0.1.0. Cette vue mesure l’assombrissement. Elle ne permet pas de conclure sur la fidélité des couleurs ou les performances.
+Sous UE 5.9, lancez `SoftBaking.StageLab` dans le même hôte temporaire. Le test enregistre des PNG dans Saved, recharge les trois résultats puis force temporairement l’extinction en mémoire pour comparaison. Sur un plateau de 17 objets, 13 des 14 candidats ont été convertis à chaque résolution. Le cube enfermé a été écarté. Un Blueprint, un objet mobile et un objet marqué ont conservé leurs matériaux. La protection maintient les lumières. À 512 px, la part des pixels UV récupérés en isolation est passée de 30,1 % à 18,2 % par rapport à la 0.2. La qualité peut varier selon les surfaces. Contrôlez les ombres à la résolution de diffusion.
+
+### Essai sur une scène d’architecture
+
+Sur une copie du modèle ArchVis d’UE 5.9, les acteurs Static Mesh natifs ont été réglés sur Static avant toute comparaison. La pelouse a reçu le tag `SoftBakeSkip` pour préserver les ombres des arbres. À 512 px, la 0.3 a converti 24 candidats sur 46, contre 17 pour la 0.2. Davantage de surfaces ont changé. L’écart absolu moyen RVB par rapport à la source est passé de 0,41 à 0,92 sur 255. Le meilleur compromis dépend du plan.
+
+Sur une RTX 5070 Ti, la médiane des durées GPU de la capture 1080p hors écran était de 2,209 ms avant et 2,201 ms après conversion en 0.3. Trois séries de 96 mesures par état ont été réalisées après chauffe. Cet écart reste dans la variabilité des mesures. L’essai porte sur une seule vue fixe dans l’éditeur et ne démontre aucun gain de FPS.

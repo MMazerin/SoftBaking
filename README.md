@@ -1,6 +1,6 @@
 # Soft Baking
 
-[Français](README.fr.md) · English | Unreal Engine 5 · Editor · **0.2.0 alpha**
+[Français](README.fr.md) · English | Unreal Engine 5 · Editor · **0.3.0 alpha**
 
 Turn opaque static props into individual Unlit surfaces in a new level. The source meshes, transforms, hierarchy, collisions and material assets stay shared. Each converted actor receives a separate HDR texture and a material override. No runtime plugin is required by these generated assets.
 
@@ -33,7 +33,9 @@ Normally, reopen the original level. For recovery, close the editor, preserve th
 
 ## How it works and where it fails
 
-The plugin rasterizes LOD0 triangles in the existing lightmap UV channel. It looks up HDR color and depth from six temporary scene captures per mesh. If some UV texels are missing, a second pass isolates this mesh and only fills holes. This preserves first-pass samples but may lose cast shadows in recovered areas. The Output Log reports counts from each pass and padding. No level cameras or Sequencer data are used.
+The plugin rasterizes LOD0 triangles in the existing lightmap UV channel. It looks up HDR color and depth from six temporary scene captures per mesh. If at least 0.1% of valid UV texels are missing, eight diagonal views of the complete scene try to recover them with their shadows. An isolated pass fills remaining holes. It can miss shadows from other objects. Earlier samples are never overwritten by the next pass. The Output Log breaks down scene, isolated and dilated texels. Oblique samples are included in the scene total.
+
+For hybrid levels, tag large surfaces that need dynamic cast shadows, such as a lawn under trees, with `SoftBakeSkip`. These surfaces stay lit and the plugin keeps the lights on. Neither level cameras nor Sequencer drive the bake.
 
 A containment check tests the centre and corners of the object bounds against larger candidate meshes using signed solid angles. It is a heuristic for closed, outward-facing solids. Objects with no initial coverage, invalid UVs, detected overlaps, over 5% missing coverage after recovery or holes after eight dilation passes are skipped. UE 5.0–5.3 use half-float depth and skip bounds radii over 200 m.
 
@@ -53,4 +55,10 @@ In an isolated UAT **HostProject** with the plugin enabled, run the editor with 
 
 Check for a successful test, a positive HDR peak and a converted count of 1/1. The test also covers a dirty map, refusal to overwrite a backup, source file integrity, a skipped cube and reloading both levels.
 
-On UE 5.9, run `SoftBaking.StageLab` in the same disposable host for the regression scene. It saves PNGs in the host's Saved directory, reloads the three results and temporarily forces lights off in memory for comparison. On a synthetic stage with 17 separate props, 13 of 14 candidates converted at each size. The enclosed cube was skipped. A Blueprint, a movable object and a tagged prop kept their materials. The guard retained the lights. When forced off at 512 px, 9.79% of initially nonblack pixels were near black, compared with 99.67% in 0.1.0. This single view measures darkening, not color accuracy or performance.
+On UE 5.9, run `SoftBaking.StageLab` in the same disposable host. It saves PNGs in Saved, reloads the three results and temporarily forces lights off in memory for comparison. On a stage with 17 separate props, 13 of 14 candidates converted at each size. The enclosed cube was skipped. A Blueprint, a movable object and a tagged prop kept their materials. The guard retained the lights. At 512 px, the share of UV texels recovered in isolation fell from 30.1% to 18.2% compared to 0.2. Greater scene coverage does not guarantee better results everywhere. Check cast shadows at your delivery resolution.
+
+### Architectural scene test
+
+In a local UE 5.9 test using the ArchVis sample, native static mesh actors were set to Static in the test copy before all comparisons. The lawn was tagged `SoftBakeSkip` to preserve tree shadows. At 512 px, 0.3 converted 24 of 46 candidates versus 17 with 0.2. More surfaces changed, so the mean absolute RGB error against the source increased from 0.41 to 0.92 on a 0–255 scale. The best setting depends on the shot.
+
+On an RTX 5070 Ti, median GPU timestamps for the 1080p offscreen capture were 2.209 ms before and 2.201 ms after the 0.3 bake. Three batches of 96 samples per state were measured after warm-up. This small difference falls within run-to-run variation. These numbers cover one fixed view in the editor and do not establish an FPS improvement.
