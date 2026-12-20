@@ -31,6 +31,10 @@ static bool SnapshotSB(UWorld* W, FString File, TArray<FColor>& Out)
     const FVector Eye(-1130,-350,490);
     Cam->SetWorldLocationAndRotation(Eye,(FVector(30,0,110)-Eye).Rotation());
     W->SendAllEndOfFrameUpdates();
+    FlushRenderingCommands();
+    FAssetCompilingManager::Get().FinishAllCompilation();
+    GShaderCompilingManager->FinishAllCompilation();
+    W->SendAllEndOfFrameUpdates();
     Cam->CaptureScene();
     FlushRenderingCommands();
     Cam->CaptureScene();
@@ -131,8 +135,47 @@ bool FSoftLab::RunTest(const FString&)
         TestTrue(TEXT("Count"),Actors==Locations.Num());
         TestTrue(TEXT("All exterior surfaces"),Baked==13);
         TestTrue(TEXT("Guard"),Report.Contains(TEXT("Lights kept")) && SoftBake::LightingDependencies(W)>0);
+        // A map reload can leave a streaming placeholder bound to an Unlit sample.
+        // Wait for the generated mip chains only in this isolated test scene.
+        FAssetCompilingManager::Get().FinishAllCompilation();
+        GShaderCompilingManager->FinishAllCompilation();
+        for(TActorIterator<AStaticMeshActor> It(W);It;++It)
+        {
+            auto* Component=It->GetStaticMeshComponent();
+            auto* Material=Component->GetMaterial(0);
+            if(!Material->GetShadingModels().HasShadingModel(MSM_Unlit)) continue;
+            const FString TexName=Material->GetOutermost()->GetName()+TEXT("_HDR");
+            auto* Texture=LoadObject<UTexture2D>(nullptr,*(TexName+TEXT(".")+FPackageName::GetShortName(TexName)));
+            if(!TestNotNull(TexName,Texture)) return false;
+            if(!TestTrue(TexName, Texture->Source.GetSizeX()==Size && Texture->Source.GetSizeY()==Size)) return false;
+            AddInfo(FString::Printf(TEXT("LAB texture %s %dx%d"),*It->GetActorLabel(),Texture->GetSizeX(),Texture->GetSizeY()));
+            Texture->UpdateResource();
+            FAssetCompilingManager::Get().FinishAllCompilation();
+            FlushRenderingCommands();
+            Texture->SetForceMipLevelsToBeResident(60.f);
+            Texture->WaitForStreaming();
+            Component->MarkRenderStateDirty();
+        }
+        W->SendAllEndOfFrameUpdates();
+        FlushRenderingCommands();
         TArray<FColor> After;
         if(!SnapshotSB(W,FString::Printf(TEXT("Hybrid%d.png"),Size),After)) return false;
+        // Discard the first readback after reload while render proxies settle.
+        TArray<FColor> First = MoveTemp(After);
+        After.Reset();
+        if(!SnapshotSB(W,FString::Printf(TEXT("Hybrid%d.png"),Size),After)) return false;
+        int32 ColdDelta=0;
+        for(int32 J=0; J<After.Num(); ++J) if(First[J]!=After[J]) ++ColdDelta;
+        AddInfo(FString::Printf(TEXT("LAB cold delta %d"),ColdDelta));
+        // Fixed QA probes on the podium, backdrop, desk and towers. Never used for baking.
+        for(FIntPoint P : {FIntPoint(410,355),FIntPoint(378,98),FIntPoint(440,301),
+                           FIntPoint(140,200),FIntPoint(222,200),FIntPoint(300,200),
+                           FIntPoint(590,200),FIntPoint(659,200),FIntPoint(731,200)})
+        {
+            const FColor Pixel=After[P.Y*960+P.X];
+            TestTrue(FString::Printf(TEXT("Surface visible / Visible surface %d,%d"),P.X,P.Y),
+                Pixel.R+Pixel.G+Pixel.B>6);
+        }
         double Error=0;
         int32 Changed=0,Active=0;
         for(int32 J=0;J<After.Num();++J){
@@ -168,6 +211,19 @@ bool FSoftLab::RunTest(const FString&)
         }
         AddInfo(FString::Printf(TEXT("LAB Lights off %d, black %d/%d (%.2f%%)"),Off,Black,Count,100.*Black/Count));
         TestTrue(TEXT("Diagnostic retains most visible surfaces"),Off==3 && Count>10000 && Black<Count/4);
+        for(TActorIterator<AActor> It(W); It; ++It)
+            if (auto* Light = Cast<ULightComponentBase>(It->GetRootComponent())) Light->SetVisibility(true);
+        TArray<FColor> Restored;
+        if(!SnapshotSB(W,FString::Printf(TEXT("Restored%d.png"),Size),Restored)) return false;
+        double Drift=0;
+        for(int32 J=0;J<After.Num();++J)
+        {
+            const FColor A=After[J], B=Restored[J];
+            Drift+=FMath::Abs(A.R-B.R)+FMath::Abs(A.G-B.G)+FMath::Abs(A.B-B.B);
+        }
+        Drift /= 3.*Active;
+        AddInfo(FString::Printf(TEXT("LAB restore drift %.4f"),Drift));
+        TestTrue(TEXT("Rendu stable / Stable render"),Drift<1.);
         TestTrue(TEXT("Source unchanged after lights off"),Hash==FMD5Hash::HashFile(*Source));
     }
     return FEditorFileUtils::LoadMap(Source, false, false);

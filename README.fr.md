@@ -1,8 +1,32 @@
 # Soft Baking
 
-Français · [English](README.md#english) | Unreal Engine 5 · Éditeur · **0.5.0 alpha**
+Français · [English](README.md#english) | Unreal Engine 5 · Éditeur · **0.6.0-beta.1**
 
 Transformez les surfaces statiques opaques en matériaux Unlit dans une nouvelle carte. Les objets restent séparés et conservent leurs transformations, leur hiérarchie et leurs collisions. Chaque acteur converti reçoit une texture HDR et un matériau qui remplace localement ses matériaux d’origine. Les assets générés fonctionnent sans module Soft Baking à l’exécution.
+
+## Bêta 1 · périmètre et contrôles
+
+Cette bêta concerne les cartes autonomes Win64 avec Static Mesh Actors opaques. Le mode par captures standard est le point de départ. UV Direct et Lumen GI restent expérimentaux. La bêta ne garantit ni un gain de FPS ni un rendu identique au viewport.
+
+La sauvegarde revérifie les fichiers source après la copie. Le plugin attend la compilation des shaders avant les captures et l’affectation des matériaux. Une texture entièrement noire ou contenant une valeur HDR non finie est refusée. Le mesh conserve son matériau et les lumières restent actives. Un objet volontairement noir peut donc être écarté.
+
+Après enregistrement de la carte, consultez `report.txt` à côté de `verified.txt` dans le dossier de sauvegarde. Il associe chaque candidat à son matériau ou à un motif de refus. `Guard 1` indique une extinction bloquée. `Guard 0` indique que le choix est disponible, sans préciser la réponse donnée. Les acteurs hors sélection ne figurent pas dans ce rapport. Après une interruption, utilisez la carte source et vérifiez les assets partiels avant de relancer.
+
+### Contrôle du plateau · bêta 1
+
+La première image après rechargement pouvait encore afficher des ressources temporaires. Le banc de test attend maintenant les textures HDR, rafraîchit leurs ressources, écarte la première lecture et vérifie neuf zones du décor. Ces étapes concernent les mesures automatisées. Dans l’éditeur, attendez la fin du chargement avant de juger la copie.
+
+Les résultats visuels de la version 0.5 sont donc à considérer comme historiques. À 512 px, lampes actives, les captures standard et Lumen diffèrent de 3,50 sur 255 en moyenne sur les pixels non noirs de la capture standard. La scène de 17 objets conserve ses lumières pour les exclusions. La comparaison ne mesure ni les FPS ni la fidélité à un viewport Lumen.
+
+### Contrôle local des sauvegardes
+
+Depuis le dossier du plugin sous PowerShell, exécutez la commande suivante avec le chemin du dossier de sauvegarde.
+
+```powershell
+./Tools/Test-SoftBakingBackup.ps1 -Folder "D:/Projet/Saved/SoftBaking/Backups/ID"
+```
+
+Le contrôle lit les tailles et empreintes des fichiers listés dans `verified.txt`. Il ne modifie aucun fichier. Il détecte des corruptions accidentelles et ne garantit pas l’authenticité du manifeste ni la disponibilité des assets externes.
 
 ## Installation sous Windows
 
@@ -41,7 +65,7 @@ Le rendu est figé. Les traces écran, les vues isolées, les caches incomplets 
 
 Le test Lumen utilise UE 5.9.0, DirectX 12 et SM6. Les tests de compatibilité des autres versions utilisent UV Direct. Pour reproduire le test Lumen dans un HostProject temporaire configuré pour Lumen, ajoutez `-dx12 -sm6 -SoftBakingLumen` aux arguments de vérification, sans `-SoftBakingUV`. Le test StageLab se limite alors à 512 px. La référence de ce test est une capture standard, pas une référence photométrique Lumen.
 
-Sur le plateau de 17 objets, les deux modes par captures ont converti 13 candidats sur 14 à 512 px. Le bake a pris 20,11 s avec Lumen et 9,19 s sans Lumen dans ces deux essais. Images identiques avec lampes conservées. Après extinction forcée, les rendus diffèrent de 4,05 sur 255 en moyenne sur les pixels non noirs du témoin. Aucun gain de FPS démontré.
+Dans la version 0.5, sur le plateau de 17 objets, les deux modes par captures ont converti 13 candidats sur 14 à 512 px. Le bake a pris 20,11 s avec Lumen et 9,19 s sans Lumen dans ces deux essais. Images identiques avec lampes conservées. Après extinction forcée, les rendus diffèrent de 4,05 sur 255 en moyenne sur les pixels non noirs du témoin. Aucun gain de FPS démontré.
 
 ## UV Direct · expérimental
 

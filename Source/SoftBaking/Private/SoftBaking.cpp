@@ -1,5 +1,8 @@
 #include "CoreMinimal.h"
 #include "HAL/IConsoleManager.h"
+#include "ShaderCompiler.h"
+#include "RenderingThread.h"
+#include "Misc/FileHelper.h"
 #include "ToolMenus.h"
 #include "Editor.h"
 #include "FileHelpers.h"
@@ -173,12 +176,17 @@ static FString Run(bool Analyze, int32 Size, bool Interactive, bool Direct = fal
     W = GEditor->GetEditorWorldContext().World();
     if (!W || W->GetOutermost()->GetName() != Output) return TEXT("La carte active ne correspond pas à la copie. Arrêt.\nOutput mismatch. Stopped.");
     FAssetCompilingManager::Get().FinishAllCompilation();
+    if (GShaderCompilingManager) GShaderCompilingManager->FinishAllCompilation();
+    W->SendAllEndOfFrameUpdates();
+    FlushRenderingCommands();
     auto Meshes = Candidates(W);
     FScopedSlowTask Progress(Meshes.Num(), FText::FromString(TEXT("Soft Baking")));
     if (Interactive) Progress.MakeDialog(true);
     TMap<UStaticMeshComponent*, UMaterial*> Pending;
     TSharedPtr<FDirectScene> Scene;
     if (Direct) Scene = BuildDirect(W);
+    FString Audit = FString::Printf(TEXT("Source %s\nCopie / Copy %s\nMode %s | %d px\n"), *Package, *Output,
+        Direct ? TEXT("UV Direct") : Lumen ? TEXT("Lumen GI") : TEXT("Capture"), Size);
     int32 Index = 0;
     for (auto* C : Meshes)
     {
@@ -186,16 +194,38 @@ static FString Run(bool Analyze, int32 Size, bool Interactive, bool Direct = fal
         Progress.EnterProgressFrame(1, FText::FromString(C->GetOwner()->GetActorLabel()));
         TArray<FFloat16Color> Pixels;
         FString Reason;
-        if (!Capture(C, Meshes, Size, Pixels, Reason, Scene.Get(), Lumen))
+        bool Ready = Capture(C, Meshes, Size, Pixels, Reason, Scene.Get(), Lumen);
+        if (Ready)
         {
+            Ready = false;
+            Reason = TEXT("texture noire / black texture");
+            for (const auto& Pixel : Pixels)
+            {
+                const float R = Pixel.R.GetFloat(), G = Pixel.G.GetFloat(), B = Pixel.B.GetFloat();
+                if (!FMath::IsFinite(R + G + B))
+                {
+                    Ready = false;
+                    Reason = TEXT("valeur HDR invalide / invalid HDR value");
+                    break;
+                }
+                if (R > 0 || G > 0 || B > 0) Ready = true;
+            }
+        }
+        if (!Ready)
+        {
+            Audit += FString::Printf(TEXT("Ignoré / Skipped %s | %s\n"), *C->GetOwner()->GetName(), *Reason);
             UE_LOG(LogTemp, Display, TEXT("Soft Baking — objet ignoré / skipped %s: %s"), *C->GetOwner()->GetActorLabel(), *Reason);
             continue;
         }
         UMaterial* M = WriteSurface(Folder / FString::Printf(TEXT("M_%05d"), ++Index),
             C->GetStaticMesh()->GetLightMapCoordinateIndex(), Size, Pixels);
         if (!M) return TEXT("Échec de l’enregistrement des assets. Copie partielle conservée.\nAsset save failed. Partial output retained.");
+        Audit += FString::Printf(TEXT("Prêt / Ready %s | %s\n"), *C->GetOwner()->GetName(), *M->GetPathName());
         Pending.Add(C, M);
     }
+    FAssetCompilingManager::Get().FinishAllCompilation();
+    if (GShaderCompilingManager) GShaderCompilingManager->FinishAllCompilation();
+    if (Progress.ShouldCancel()) return TEXT("Annulé avant affectation. / Cancelled before assignment.");
     // Never let an earlier baked material influence later captures.
     for (const auto& Pair : Pending)
     {
@@ -203,6 +233,8 @@ static FString Run(bool Analyze, int32 Size, bool Interactive, bool Direct = fal
         for (int32 I = 0; I < Pair.Key->GetNumMaterials(); ++I)
             Pair.Key->SetMaterial(I, Pair.Value);
     }
+    W->SendAllEndOfFrameUpdates();
+    FlushRenderingCommands();
     const int32 Remaining = LightingDependencies(W);
     const bool Locked = Remaining > 0 || Pending.Num() != Count || Pending.Num() != Meshes.Num();
     if (!Locked && Pending.Num() && Interactive && FMessageDialog::Open(EAppMsgType::YesNo, FText::FromString(
@@ -220,6 +252,9 @@ static FString Run(bool Analyze, int32 Size, bool Interactive, bool Direct = fal
         }
     }
     if (!FEditorFileUtils::SaveMap(W, File)) return TEXT("Échec de l’enregistrement final. Vérifiez la copie ouverte.\nFinal save failed. Inspect the open copy.");
+    Audit += FString::Printf(TEXT("Convertis / Converted %d/%d | Protection / Guard %d\n"), Pending.Num(), Meshes.Num(), int32(Locked));
+    if (!FFileHelper::SaveStringToFile(Audit, *(Destination / TEXT("report.txt")), FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
+        UE_LOG(LogTemp, Warning, TEXT("Rapport non écrit / Report write failed: %s"), *Destination);
     const FString Notice = Locked ? FString::Printf(
         TEXT("\nLights kept: %d potentially lit components or incomplete bake. See Output Log."), Remaining) : FString();
     const FString French = Interactive ? FString::Printf(TEXT("%d/%d objets convertis. %s\nCarte %s\nSauvegarde %s\n\n"),
@@ -313,6 +348,9 @@ bool FSoftBakingSmoke::RunTest(const FString&)
     if (!TestTrue(TEXT("Converted cube"), Report.StartsWith(TEXT("Baked 1/1")))) return false;
     FString Head, BackupPath;
     if (!Report.Split(TEXT("Backup: "), &Head, &BackupPath)) return false;
+    FString AuditText;
+    TestTrue(TEXT("Rapport / Report"), FFileHelper::LoadFileToString(AuditText, *(BackupPath / TEXT("report.txt"))) &&
+        AuditText.Contains(TEXT("Converted 1/1")) && AuditText.Contains(TEXT("Guard 1")));
     TestTrue(TEXT("Source unchanged"), Original.IsValid() && Original == FMD5Hash::HashFile(*Source));
     TestTrue(TEXT("Backup matches"), Original == FMD5Hash::HashFile(*(BackupPath / FPaths::GetCleanFilename(Source))));
     TestFalse(TEXT("Refuses overwrite"), SoftBake::Backup(Source, BackupPath, Root));

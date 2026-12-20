@@ -1,8 +1,32 @@
 # Soft Baking
 
-Français · [English](README.md#english) | Unreal Engine 5 · Éditeur · **0.5.0 alpha**
+Français · [English](README.md#english) | Unreal Engine 5 · Éditeur · **0.6.0-beta.1**
 
 Transformez les surfaces statiques opaques en matériaux Unlit dans une nouvelle carte. Les objets restent séparés et conservent leurs transformations, leur hiérarchie et leurs collisions. Chaque acteur converti reçoit une texture HDR et un matériau qui remplace localement ses matériaux d’origine. Les assets générés fonctionnent sans module Soft Baking à l’exécution.
+
+## Bêta 1 · périmètre et contrôles
+
+Cette bêta concerne les cartes autonomes Win64 avec Static Mesh Actors opaques. Le mode par captures standard est le point de départ. UV Direct et Lumen GI restent expérimentaux. La bêta ne garantit ni un gain de FPS ni un rendu identique au viewport.
+
+La sauvegarde revérifie les fichiers source après la copie. Le plugin attend la compilation des shaders avant les captures et l’affectation des matériaux. Une texture entièrement noire ou contenant une valeur HDR non finie est refusée. Le mesh conserve son matériau et les lumières restent actives. Un objet volontairement noir peut donc être écarté.
+
+Après enregistrement de la carte, consultez `report.txt` à côté de `verified.txt` dans le dossier de sauvegarde. Il associe chaque candidat à son matériau ou à un motif de refus. `Guard 1` indique une extinction bloquée. `Guard 0` indique que le choix est disponible, sans préciser la réponse donnée. Les acteurs hors sélection ne figurent pas dans ce rapport. Après une interruption, utilisez la carte source et vérifiez les assets partiels avant de relancer.
+
+### Contrôle du plateau · bêta 1
+
+La première image après rechargement pouvait encore afficher des ressources temporaires. Le banc de test attend maintenant les textures HDR, rafraîchit leurs ressources, écarte la première lecture et vérifie neuf zones du décor. Ces étapes concernent les mesures automatisées. Dans l’éditeur, attendez la fin du chargement avant de juger la copie.
+
+Les résultats visuels de la version 0.5 sont donc à considérer comme historiques. À 512 px, lampes actives, les captures standard et Lumen diffèrent de 3,50 sur 255 en moyenne sur les pixels non noirs de la capture standard. La scène de 17 objets conserve ses lumières pour les exclusions. La comparaison ne mesure ni les FPS ni la fidélité à un viewport Lumen.
+
+### Contrôle local des sauvegardes
+
+Depuis le dossier du plugin sous PowerShell, exécutez la commande suivante avec le chemin du dossier de sauvegarde.
+
+```powershell
+./Tools/Test-SoftBakingBackup.ps1 -Folder "D:/Projet/Saved/SoftBaking/Backups/ID"
+```
+
+Le contrôle lit les tailles et empreintes des fichiers listés dans `verified.txt`. Il ne modifie aucun fichier. Il détecte des corruptions accidentelles et ne garantit pas l’authenticité du manifeste ni la disponibilité des assets externes.
 
 ## Installation sous Windows
 
@@ -41,7 +65,7 @@ Le rendu est figé. Les traces écran, les vues isolées, les caches incomplets 
 
 Le test Lumen utilise UE 5.9.0, DirectX 12 et SM6. Les tests de compatibilité des autres versions utilisent UV Direct. Pour reproduire le test Lumen dans un HostProject temporaire configuré pour Lumen, ajoutez `-dx12 -sm6 -SoftBakingLumen` aux arguments de vérification, sans `-SoftBakingUV`. Le test StageLab se limite alors à 512 px. La référence de ce test est une capture standard, pas une référence photométrique Lumen.
 
-Sur le plateau de 17 objets, les deux modes par captures ont converti 13 candidats sur 14 à 512 px. Le bake a pris 20,11 s avec Lumen et 9,19 s sans Lumen dans ces deux essais. Images identiques avec lampes conservées. Après extinction forcée, les rendus diffèrent de 4,05 sur 255 en moyenne sur les pixels non noirs du témoin. Aucun gain de FPS démontré.
+Dans la version 0.5, sur le plateau de 17 objets, les deux modes par captures ont converti 13 candidats sur 14 à 512 px. Le bake a pris 20,11 s avec Lumen et 9,19 s sans Lumen dans ces deux essais. Images identiques avec lampes conservées. Après extinction forcée, les rendus diffèrent de 4,05 sur 255 en moyenne sur les pixels non noirs du témoin. Aucun gain de FPS démontré.
 
 ## UV Direct · expérimental
 
@@ -97,9 +121,33 @@ Sur la même copie ArchVis à 512 px, UV Direct convertit 20 objets sur 46. Un o
 
 # English
 
-[Français](README.fr.md) · English | Unreal Engine 5 · Editor · **0.5.0 alpha**
+[Français](README.fr.md) · English | Unreal Engine 5 · Editor · **0.6.0-beta.1**
 
 Turn opaque static props into individual Unlit surfaces in a new level. The source meshes, transforms, hierarchy, collisions and material assets stay shared. Each converted actor receives a separate HDR texture and a material override. No runtime plugin is required by these generated assets.
+
+## Beta 1 · scope and checks
+
+This beta covers standalone Win64 maps with opaque Static Mesh Actors. Start with standard captures. UV Direct and Lumen GI remain experimental. The beta guarantees neither a frame rate gain nor an exact viewport match.
+
+Backup checks the source files again after copying. The plugin waits for shader compilation before capturing and assigning materials. It rejects completely black textures and non-finite HDR values. The mesh keeps its material and lights stay on. Intentionally black objects may therefore be skipped.
+
+After saving the map, open `report.txt` beside `verified.txt` in the backup directory. It lists each candidate with its material or rejection reason. `Guard 1` means light shutdown was blocked. `Guard 0` means the choice was available and does not record the answer. Actors outside the candidate list are omitted. After interruption, return to the source map and inspect partial assets before retrying.
+
+### Stage verification · beta 1
+
+The first image after reload could still display temporary resources. The test harness now waits for HDR textures, refreshes their render resources, discards the first readback and checks nine areas of the set. These steps apply to automated measurements. In the editor, wait for loading to finish before assessing the copy.
+
+Treat the 0.5 visual results as historical. At 512 px with lights on, standard and Lumen captures differ by 3.50 out of 255 on average over nonblack standard capture pixels. The 17-object scene keeps its lights for excluded actors. This comparison measures neither FPS nor fidelity to a Lumen viewport.
+
+### Local backup verification
+
+From the plugin folder in PowerShell, run the following command using your backup folder path.
+
+```powershell
+./Tools/Test-SoftBakingBackup.ps1 -Folder "D:/Project/Saved/SoftBaking/Backups/ID"
+```
+
+This read-only check compares sizes and checksums for the files listed in `verified.txt`. It detects accidental corruption and cannot guarantee manifest authenticity or availability of external assets.
 
 ## Install on Windows
 
@@ -138,7 +186,7 @@ The result is frozen. Screen traces, isolated views, incomplete caches and light
 
 Lumen testing uses UE 5.9.0, DirectX 12 and SM6. Compatibility tests on other versions use UV Direct. To reproduce the Lumen test in a temporary Lumen-enabled HostProject, add `-dx12 -sm6 -SoftBakingLumen` to the verification arguments and omit `-SoftBakingUV`. StageLab then runs at 512 px only. Its reference is a standard capture and cannot validate photometric accuracy against a Lumen viewport.
 
-On the 17-object stage both capture modes converted 13 of 14 candidates at 512 px. Baking took 20.11 s with Lumen and 9.19 s without Lumen in these two runs. Images were identical with lights retained. With lights forcibly disabled, the renders differ by 4.05 out of 255 on average over nonblack control pixels. No frame rate gain established.
+In version 0.5, on the 17-object stage both capture modes converted 13 of 14 candidates at 512 px. Baking took 20.11 s with Lumen and 9.19 s without Lumen in these two runs. Images were identical with lights retained. With lights forcibly disabled, the renders differ by 4.05 out of 255 on average over nonblack control pixels. No frame rate gain established.
 
 ## UV Direct · experimental
 
