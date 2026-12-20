@@ -9,18 +9,38 @@
 #include "Misc/ScopeExit.h"
 #include "UObject/StrongObjectPtr.h"
 
+#include "EngineUtils.h"
+#include "Components/DirectionalLightComponent.h"
+#include "Components/SpotLightComponent.h"
+#include "Materials/MaterialInterface.h"
+#include "IMaterialBakingModule.h"
+#include "MaterialBakingStructures.h"
+#include "Async/ParallelFor.h"
+
 namespace SoftBake
 {
 struct FSample
 {
     FVector Point = FVector::ZeroVector;
     FVector Normal = FVector::ZeroVector;
+    FVector Face = FVector::ZeroVector;
+    FVector2D UV = FVector2D::ZeroVector;
+    int32 Slot = INDEX_NONE;
     double Score = -1;
     uint8 Pass = 0;
 };
 
+#include "Direct.inl"
+
+TSharedPtr<FDirectScene> BuildDirect(UWorld* W)
+{
+    auto Result = MakeShared<FDirectScene>();
+    Result->Gather(W);
+    return Result;
+}
+
 // LOD0 render vertices contain generated lightmap UVs as well as authored channels.
-static bool Rasterize(UStaticMeshComponent* Mesh, int32 Size, TArray<FSample>& Samples)
+static bool Rasterize(UStaticMeshComponent* Mesh, int32 Size, TArray<FSample>& Samples, bool Direct)
 {
     const UStaticMesh* Asset = Mesh->GetStaticMesh();
     const auto& LOD = Asset->GetRenderData()->LODResources[0];
@@ -30,13 +50,26 @@ static bool Rasterize(UStaticMeshComponent* Mesh, int32 Size, TArray<FSample>& S
     const FTransform Transform = Mesh->GetComponentTransform();
     Samples.SetNum(Size * Size);
     int32 Used = 0;
+    int32 Section = 0;
+    const auto NormalMatrix = Transform.ToMatrixWithScale().Inverse().GetTransposed();
     for (int32 I = 0; I + 2 < Indices.Num(); I += 3)
     {
-        FVector P[3];
+        FVector P[3], Normals[3];
+        FVector2D UV[3];
+        if (Direct)
+        {
+            while (Section < LOD.Sections.Num() && uint32(I) >= LOD.Sections[Section].FirstIndex + 3*LOD.Sections[Section].NumTriangles) ++Section;
+            if (!LOD.Sections.IsValidIndex(Section)) return false;
+        }
         FVector2D T[3];
         for (int32 J = 0; J < 3; ++J)
         {
             const uint32 V = Indices[I + J];
+            if (Direct)
+            {
+                UV[J] = FVector2D(VB.StaticMeshVertexBuffer.GetVertexUV(V,0));
+                Normals[J] = FVector(NormalMatrix.TransformVector(FVector(VB.StaticMeshVertexBuffer.VertexTangentZ(V)))).GetSafeNormal();
+            }
             P[J] = Transform.TransformPosition(FVector(VB.PositionVertexBuffer.VertexPosition(V)));
             T[J] = FVector2D(VB.StaticMeshVertexBuffer.GetVertexUV(V, Channel)) * Size;
             if (T[J].ContainsNaN() || T[J].X < 0 || T[J].X > Size || T[J].Y < 0 || T[J].Y > Size)
@@ -60,6 +93,13 @@ static bool Rasterize(UStaticMeshComponent* Mesh, int32 Size, TArray<FSample>& S
             if (S.Score < 0) ++Used;
             S.Point = Q;
             S.Normal = N;
+            if (Direct)
+            {
+                S.Normal = ((1.-U-V)*Normals[0]+U*Normals[1]+V*Normals[2]).GetSafeNormal();
+                S.Face = (S.Normal | N) < 0 ? -N : N;
+                S.UV = UV[0] + U*(UV[1]-UV[0]) + V*(UV[2]-UV[0]);
+                S.Slot = LOD.Sections[Section].MaterialIndex;
+            }
             S.Score = 0;
         }
     }
@@ -112,97 +152,104 @@ static bool Enclosed(UStaticMeshComponent* Mesh, const TArray<UStaticMeshCompone
 }
 
 bool Capture(UStaticMeshComponent* Mesh, const TArray<UStaticMeshComponent*>& Scene,
-    int32 Size, TArray<FFloat16Color>& Pixels, FString& Reason)
+    int32 Size, TArray<FFloat16Color>& Pixels, FString& Reason, FDirectScene* Direct)
 {
     TArray<FSample> Samples;
-    Reason = TEXT("inside another solid");
+    Reason = TEXT("dans un autre solide / inside another solid");
     if (Enclosed(Mesh, Scene)) return false;
-    Reason = TEXT("invalid or overlapping UVs");
-    if (!Rasterize(Mesh, Size, Samples)) return false;
+    Reason = TEXT("UV invalides ou superposés / invalid or overlapping UVs");
+    if (!Rasterize(Mesh, Size, Samples, Direct != nullptr)) return false;
 
-    Reason = TEXT("depth range or render readback");
-    const int32 Width = Size * 2;
-    TStrongObjectPtr<UTextureRenderTarget2D> Target(NewObject<UTextureRenderTarget2D>());
-#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 4
-    // Older render targets reject RGBA32f. Depth in alpha is in centimetres.
-    if (Mesh->Bounds.SphereRadius > 20000.) return false;
-    Target->InitCustomFormat(Width, Width, PF_FloatRGBA, true);
-#else
-    Target->InitCustomFormat(Width, Width, PF_A32B32G32R32F, true);
-#endif
-    Target->UpdateResourceImmediate(true);
-    USceneCaptureComponent2D* Camera = NewObject<USceneCaptureComponent2D>(
-        GetTransientPackage(), NAME_None, RF_Transient);
-    Camera->bCaptureEveryFrame = false;
-    Camera->bCaptureOnMovement = false;
-    Camera->ShowFlags.SetDynamicShadows(true);
-    Camera->CaptureSource = SCS_SceneColorSceneDepth;
-    Camera->TextureTarget = Target.Get();
-    Camera->FOVAngle = 60;
-    Camera->RegisterComponentWithWorld(Mesh->GetWorld());
-    ON_SCOPE_EXIT { Camera->DestroyComponent(); };
-    Pixels.SetNumZeroed(Size * Size);
-    const double Radius = FMath::Max(10., double(Mesh->Bounds.SphereRadius));
-    const double Focal = .5 * Width / FMath::Tan(PI / 6.);
-    int32 Unresolved = 0;
-    for (const FSample& S : Samples) if (S.Score == 0) ++Unresolved;
-    const int32 Valid = Unresolved;
-    // Preserve the best axial sample. Try four diagonal pairs in the complete
-    // scene before isolation, so nearby geometry still casts shadows.
-    const FVector Axes[] = {FVector::ForwardVector, FVector::RightVector, FVector::UpVector};
-    const FVector Oblique[] = {
-        FVector(1,1,1).GetSafeNormal(), FVector(-1,1,1).GetSafeNormal(),
-        FVector(1,-1,1).GetSafeNormal(), FVector(-1,-1,1).GetSafeNormal()
-    };
-    for (uint8 Pass = 0; Pass < 3; ++Pass)
+    int32 Valid = 0;
+    for (const auto& S : Samples) if (S.Score == 0) ++Valid;
+    if (Direct)
     {
-        if (!Unresolved) break;
-        if (Pass == 1 && Unresolved * 1000 < Valid) continue;
-        if (Pass == 2)
+        if (!Direct->Shade(Mesh, Size, Samples, Pixels, Reason)) return false;
+    }
+    else
+    {
+        Reason = TEXT("profondeur ou lecture du rendu / depth range or render readback");
+        const int32 Width = Size * 2;
+        TStrongObjectPtr<UTextureRenderTarget2D> Target(NewObject<UTextureRenderTarget2D>());
+    #if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 4
+        // Older render targets reject RGBA32f. Depth in alpha is in centimetres.
+        if (Mesh->Bounds.SphereRadius > 20000.) return false;
+        Target->InitCustomFormat(Width, Width, PF_FloatRGBA, true);
+    #else
+        Target->InitCustomFormat(Width, Width, PF_A32B32G32R32F, true);
+    #endif
+        Target->UpdateResourceImmediate(true);
+        USceneCaptureComponent2D* Camera = NewObject<USceneCaptureComponent2D>(
+            GetTransientPackage(), NAME_None, RF_Transient);
+        Camera->bCaptureEveryFrame = false;
+        Camera->bCaptureOnMovement = false;
+        Camera->ShowFlags.SetDynamicShadows(true);
+        Camera->CaptureSource = SCS_SceneColorSceneDepth;
+        Camera->TextureTarget = Target.Get();
+        Camera->FOVAngle = 60;
+        Camera->RegisterComponentWithWorld(Mesh->GetWorld());
+        ON_SCOPE_EXIT { Camera->DestroyComponent(); };
+        Pixels.SetNumZeroed(Size * Size);
+        const double Radius = FMath::Max(10., double(Mesh->Bounds.SphereRadius));
+        const double Focal = .5 * Width / FMath::Tan(PI / 6.);
+        int32 Unresolved = 0;
+        for (const FSample& S : Samples) if (S.Score == 0) ++Unresolved;
+        // Preserve the best axial sample. Try four diagonal pairs in the complete
+        // scene before isolation, so nearby geometry still casts shadows.
+        const FVector Axes[] = {FVector::ForwardVector, FVector::RightVector, FVector::UpVector};
+        const FVector Oblique[] = {
+            FVector(1,1,1).GetSafeNormal(), FVector(-1,1,1).GetSafeNormal(),
+            FVector(1,-1,1).GetSafeNormal(), FVector(-1,-1,1).GetSafeNormal()
+        };
+        for (uint8 Pass = 0; Pass < 3; ++Pass)
         {
-            if (Unresolved == Valid)
+            if (!Unresolved) break;
+            if (Pass == 1 && Unresolved * 1000 < Valid) continue;
+            if (Pass == 2)
             {
-                Reason = TEXT("no visible surface in scene");
-                return false;
+                if (Unresolved == Valid)
+                {
+                    Reason = TEXT("aucune surface visible / no visible surface in scene");
+                    return false;
+                }
+                Camera->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
+                Camera->ShowOnlyComponent(Mesh);
             }
-            Camera->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
-            Camera->ShowOnlyComponent(Mesh);
-        }
-        const TArrayView<const FVector> Directions = Pass == 1
-            ? TArrayView<const FVector>(Oblique) : TArrayView<const FVector>(Axes);
-        for (const FVector& Axis : Directions)
-        for (const int32 Sign : {-1, 1})
-        {
-            const FVector Forward = Axis * Sign;
-            const FVector Eye = Mesh->Bounds.Origin - Forward * (Radius * 2.25);
-            const FQuat Rotation = Forward.Rotation().Quaternion();
-            Camera->SetWorldLocationAndRotation(Eye, Rotation);
-            Camera->CaptureScene();
-            TArray<FLinearColor> Frame;
-            if (!Target->GameThread_GetRenderTargetResource()->ReadLinearColorPixels(
-                    Frame, FReadSurfaceDataFlags(RCM_MinMax)) || Frame.Num() != Width * Width) return false;
-            for (int32 I = 0; I < Samples.Num(); ++I)
+            const TArrayView<const FVector> Directions = Pass == 1
+                ? TArrayView<const FVector>(Oblique) : TArrayView<const FVector>(Axes);
+            for (const FVector& Axis : Directions)
+            for (const int32 Sign : {-1, 1})
             {
-                FSample& S = Samples[I];
-                if (S.Score < 0 || (S.Score > 0 && S.Pass != Pass)) continue;
-                const FVector Local = Rotation.UnrotateVector(S.Point - Eye);
-                const double Face = FMath::Abs(S.Normal | (S.Point - Eye).GetSafeNormal());
-                if (Face <= FMath::Max(.15, S.Score) || Local.X <= 0) continue;
-                const int32 X = FMath::FloorToInt(Width * .5 + Focal * Local.Y / Local.X);
-                const int32 Y = FMath::FloorToInt(Width * .5 - Focal * Local.Z / Local.X);
-                if (X < 0 || X >= Width || Y < 0 || Y >= Width) continue;
-                const FLinearColor C = Frame[Y * Width + X];
-                // Alpha stores linear view-space depth. Reject foreground occluders.
-                if (!FMath::IsFinite(C.A) || FMath::Abs(C.A - Local.X) > Local.X / (Focal * Face)) continue;
-                if (!FMath::IsFinite(C.R + C.G + C.B)) continue;
-                if (S.Score == 0) --Unresolved;
-                S.Score = Face;
-                S.Pass = Pass;
-                Pixels[I] = FFloat16Color(FLinearColor(C.R, C.G, C.B, 1));
+                const FVector Forward = Axis * Sign;
+                const FVector Eye = Mesh->Bounds.Origin - Forward * (Radius * 2.25);
+                const FQuat Rotation = Forward.Rotation().Quaternion();
+                Camera->SetWorldLocationAndRotation(Eye, Rotation);
+                Camera->CaptureScene();
+                TArray<FLinearColor> Frame;
+                if (!Target->GameThread_GetRenderTargetResource()->ReadLinearColorPixels(
+                        Frame, FReadSurfaceDataFlags(RCM_MinMax)) || Frame.Num() != Width * Width) return false;
+                for (int32 I = 0; I < Samples.Num(); ++I)
+                {
+                    FSample& S = Samples[I];
+                    if (S.Score < 0 || (S.Score > 0 && S.Pass != Pass)) continue;
+                    const FVector Local = Rotation.UnrotateVector(S.Point - Eye);
+                    const double Face = FMath::Abs(S.Normal | (S.Point - Eye).GetSafeNormal());
+                    if (Face <= FMath::Max(.15, S.Score) || Local.X <= 0) continue;
+                    const int32 X = FMath::FloorToInt(Width * .5 + Focal * Local.Y / Local.X);
+                    const int32 Y = FMath::FloorToInt(Width * .5 - Focal * Local.Z / Local.X);
+                    if (X < 0 || X >= Width || Y < 0 || Y >= Width) continue;
+                    const FLinearColor C = Frame[Y * Width + X];
+                    // Alpha stores linear view-space depth. Reject foreground occluders.
+                    if (!FMath::IsFinite(C.A) || FMath::Abs(C.A - Local.X) > Local.X / (Focal * Face)) continue;
+                    if (!FMath::IsFinite(C.R + C.G + C.B)) continue;
+                    if (S.Score == 0) --Unresolved;
+                    S.Score = Face;
+                    S.Pass = Pass;
+                    Pixels[I] = FFloat16Color(FLinearColor(C.R, C.G, C.B, 1));
+                }
             }
         }
     }
-
     int32 Covered = 0, Missing = 0;
     TArray<int32> Edge;
     for (int32 I = 0; I < Samples.Num(); ++I)
@@ -210,7 +257,7 @@ bool Capture(UStaticMeshComponent* Mesh, const TArray<UStaticMeshComponent*>& Sc
         if (Samples[I].Score > 0) { ++Covered; Edge.Add(I); }
         else if (Samples[I].Score == 0) ++Missing;
     }
-    Reason = FString::Printf(TEXT("depth coverage %d/%d"), Covered, Valid);
+    Reason = FString::Printf(TEXT("couverture en profondeur / depth coverage %d/%d"), Covered, Valid);
     if (!Covered || Missing * 100 > (Covered + Missing) * 5) return false;
 
     // Dilate valid pixels into the UV padding. Reject larger unobserved holes.
@@ -235,7 +282,7 @@ bool Capture(UStaticMeshComponent* Mesh, const TArray<UStaticMeshComponent*>& Sc
         if (S.Pass == 1) ++Extra;
         if (S.Pass == 2) ++Isolated;
     }
-    UE_LOG(LogTemp, Display, TEXT("Soft Baking %s: %d scene, %d isolated, %d dilated UV texels (%d oblique)"),
+    UE_LOG(LogTemp, Display, TEXT("Soft Baking %s: %d scène/scene, %d isolés/isolated, %d dilatés/dilated UV texels (%d obliques/oblique)"),
         *Mesh->GetOwner()->GetActorLabel(), Covered - Isolated, Isolated, Valid - Covered, Extra);
     return true;
 }

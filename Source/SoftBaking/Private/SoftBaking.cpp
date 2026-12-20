@@ -24,8 +24,13 @@
 
 namespace SoftBake
 {
+struct FDirectScene;
+#if WITH_DEV_AUTOMATION_TESTS
+bool CheckDirectShadow();
+#endif
+TSharedPtr<FDirectScene> BuildDirect(UWorld* W);
 bool Capture(UStaticMeshComponent* Mesh, const TArray<UStaticMeshComponent*>& Scene,
-    int32 Size, TArray<FFloat16Color>& Pixels, FString& Reason);
+    int32 Size, TArray<FFloat16Color>& Pixels, FString& Reason, FDirectScene* Direct);
 bool Backup(const FString& Map, const FString& Destination, const FString& Package);
 
 static bool SaveAsset(UObject* Asset)
@@ -109,7 +114,7 @@ static int32 LightingDependencies(UWorld* W)
                 if (!M || !M->GetShadingModels().HasOnlyShadingModel(MSM_Unlit))
                 {
                     ++Count;
-                    UE_LOG(LogTemp, Display, TEXT("Soft Baking retains lights for %s / %s"),
+                    UE_LOG(LogTemp, Display, TEXT("Soft Baking — lumières conservées pour / retains lights for %s / %s"),
                         *It->GetActorLabel(), *C->GetName());
                     break;
                 }
@@ -119,19 +124,19 @@ static int32 LightingDependencies(UWorld* W)
     return Count;
 }
 
-static FString Run(bool Analyze, int32 Size, bool Interactive)
+static FString Run(bool Analyze, int32 Size, bool Interactive, bool Direct = false)
 {
-    if (!GEditor || GEditor->PlayWorld) return TEXT("Stop PIE before running Soft Baking.");
+    if (!GEditor || GEditor->PlayWorld) return TEXT("Arrêtez le mode jeu avant de lancer Soft Baking.\nStop PIE before running Soft Baking.");
     UWorld* W = GEditor->GetEditorWorldContext().World();
     if (!W || !W->PersistentLevel || W->GetWorldPartition() || W->PersistentLevel->IsUsingExternalActors()
         || W->GetStreamingLevels().Num() || W->GetNumLevels() != 1)
-        return TEXT("Only standalone, non-partitioned maps with internal actors are supported.");
+        return TEXT("Utilisez une carte autonome sans partition ni acteurs externes.\nOnly standalone, non-partitioned maps with internal actors are supported.");
     UPackage* Source = W->GetOutermost();
     const FString Package = Source->GetName();
     const int32 Count = Candidates(W).Num();
-    if (Analyze || Count == 0) return FString::Printf(TEXT("%d candidate(s). UV and visibility checks run during baking."), Count);
+    if (Analyze || Count == 0) return FString::Printf(TEXT("%d candidat(s). UV et visibilité vérifiés pendant le bake.\n%d candidate(s). UV and visibility checks run during baking."), Count, Count);
     if (!Package.StartsWith(TEXT("/Game/")) || Source->IsDirty() || GUsingNullRHI)
-        return TEXT("Save the map under /Game and use a graphics device.");
+        return TEXT("Enregistrez la carte sous /Game et utilisez un périphérique graphique.\nSave the map under /Game and use a graphics device.");
     const FString Map = FPackageName::LongPackageNameToFilename(Package, TEXT(".umap"));
     const FString Id = FDateTime::UtcNow().ToString(TEXT("%Y%m%d_%H%M%S_")) + FGuid::NewGuid().ToString().Left(8);
     const FString Folder = TEXT("/Game/SoftBaking/B_") + Id;
@@ -139,37 +144,39 @@ static FString Run(bool Analyze, int32 Size, bool Interactive)
     const FString File = FPackageName::LongPackageNameToFilename(Output, TEXT(".umap"));
     const FString Destination = FPaths::ProjectSavedDir() / TEXT("SoftBaking/Backups") / Id;
     if (Interactive && FMessageDialog::Open(EAppMsgType::YesNo, FText::FromString(
-        FString::Printf(TEXT("Back up %s and switch to %s?\n%d candidates, %d px. You can keep lights for excluded objects."),
-            *Package, *Output, Count, Size))) != EAppReturnType::Yes) return TEXT("Cancelled.");
+        FString::Printf(TEXT("Sauvegarder %s et ouvrir %s ?\n%d candidats, %d px. Vous pouvez garder les lumières pour les objets exclus.\n\nBack up %s and switch to %s?\n%d candidates, %d px. You can keep lights for excluded objects."),
+            *Package, *Output, Count, Size, *Package, *Output, Count, Size))) != EAppReturnType::Yes) return TEXT("Annulé.\nCancelled.");
     if (IFileManager::Get().DirectoryExists(*FPaths::GetPath(File)) || !Backup(Map, Destination, Package))
-        return TEXT("Backup or destination check failed. Conversion stopped.");
-    UE_LOG(LogTemp, Display, TEXT("Soft Baking backup: %s"), *Destination);
-    if (!FEditorFileUtils::SaveMap(W, File)) return TEXT("Save As failed.");
+        return TEXT("Échec de la sauvegarde ou de la vérification de la destination. Conversion arrêtée.\nBackup or destination check failed. Conversion stopped.");
+    UE_LOG(LogTemp, Display, TEXT("Sauvegarde / Soft Baking backup: %s"), *Destination);
+    if (!FEditorFileUtils::SaveMap(W, File)) return TEXT("Échec de l’enregistrement de la copie.\nSave As failed.");
     W = GEditor->GetEditorWorldContext().World();
     if ((!W || W->GetOutermost()->GetName() != Output) &&
-        !FEditorFileUtils::LoadMap(File, false, false)) return TEXT("Cannot open output.");
+        !FEditorFileUtils::LoadMap(File, false, false)) return TEXT("Impossible d’ouvrir la copie.\nCannot open output.");
     W = GEditor->GetEditorWorldContext().World();
-    if (!W || W->GetOutermost()->GetName() != Output) return TEXT("Output mismatch. Stopped.");
+    if (!W || W->GetOutermost()->GetName() != Output) return TEXT("La carte active ne correspond pas à la copie. Arrêt.\nOutput mismatch. Stopped.");
     FAssetCompilingManager::Get().FinishAllCompilation();
     auto Meshes = Candidates(W);
     FScopedSlowTask Progress(Meshes.Num(), FText::FromString(TEXT("Soft Baking")));
     if (Interactive) Progress.MakeDialog(true);
     TMap<UStaticMeshComponent*, UMaterial*> Pending;
+    TSharedPtr<FDirectScene> Scene;
+    if (Direct) Scene = BuildDirect(W);
     int32 Index = 0;
     for (auto* C : Meshes)
     {
-        if (Progress.ShouldCancel()) return TEXT("Cancelled before assignment. Partial assets may remain.");
+        if (Progress.ShouldCancel()) return TEXT("Annulé avant affectation. Des assets partiels peuvent subsister.\nCancelled before assignment. Partial assets may remain.");
         Progress.EnterProgressFrame(1, FText::FromString(C->GetOwner()->GetActorLabel()));
         TArray<FFloat16Color> Pixels;
         FString Reason;
-        if (!Capture(C, Meshes, Size, Pixels, Reason))
+        if (!Capture(C, Meshes, Size, Pixels, Reason, Scene.Get()))
         {
-            UE_LOG(LogTemp, Display, TEXT("Soft Baking skipped %s: %s"), *C->GetOwner()->GetActorLabel(), *Reason);
+            UE_LOG(LogTemp, Display, TEXT("Soft Baking — objet ignoré / skipped %s: %s"), *C->GetOwner()->GetActorLabel(), *Reason);
             continue;
         }
         UMaterial* M = WriteSurface(Folder / FString::Printf(TEXT("M_%05d"), ++Index),
             C->GetStaticMesh()->GetLightMapCoordinateIndex(), Size, Pixels);
-        if (!M) return TEXT("Asset save failed. Partial output retained.");
+        if (!M) return TEXT("Échec de l’enregistrement des assets. Copie partielle conservée.\nAsset save failed. Partial output retained.");
         Pending.Add(C, M);
     }
     // Never let an earlier baked material influence later captures.
@@ -182,7 +189,7 @@ static FString Run(bool Analyze, int32 Size, bool Interactive)
     const int32 Remaining = LightingDependencies(W);
     const bool Locked = Remaining > 0 || Pending.Num() != Count || Pending.Num() != Meshes.Num();
     if (!Locked && Pending.Num() && Interactive && FMessageDialog::Open(EAppMsgType::YesNo, FText::FromString(
-        FString::Printf(TEXT("Converted %d/%d candidates. Disable native light actors in the copy? No lit material slots detected. Dynamic or spawned objects may still need lights."), Pending.Num(), Meshes.Num()))) == EAppReturnType::Yes)
+        FString::Printf(TEXT("%d/%d candidats convertis. Désactiver les lumières natives dans la copie ? Aucun matériau éclairé détecté. Les objets dynamiques ou créés en jeu peuvent encore en avoir besoin.\n\nConverted %d/%d candidates. Disable native light actors in the copy? No lit material slots detected. Dynamic or spawned objects may still need lights."), Pending.Num(), Meshes.Num(), Pending.Num(), Meshes.Num()))) == EAppReturnType::Yes)
     {
         for (TActorIterator<AActor> It(W); It; ++It)
         {
@@ -195,10 +202,13 @@ static FString Run(bool Analyze, int32 Size, bool Interactive)
             }
         }
     }
-    if (!FEditorFileUtils::SaveMap(W, File)) return TEXT("Final save failed. Inspect the open copy.");
+    if (!FEditorFileUtils::SaveMap(W, File)) return TEXT("Échec de l’enregistrement final. Vérifiez la copie ouverte.\nFinal save failed. Inspect the open copy.");
     const FString Notice = Locked ? FString::Printf(
         TEXT("\nLights kept: %d potentially lit components or incomplete bake. See Output Log."), Remaining) : FString();
-    return FString::Printf(TEXT("Baked %d/%d.%s\n%s\nBackup: %s"), Pending.Num(), Meshes.Num(), *Notice, *Output, *Destination);
+    const FString French = Interactive ? FString::Printf(TEXT("%d/%d objets convertis. %s\nCarte %s\nSauvegarde %s\n\n"),
+        Pending.Num(), Meshes.Num(), Locked ? *FString::Printf(TEXT("Lumières conservées. %d composants potentiellement éclairés ou bake incomplet. Voir le journal."), Remaining) : TEXT(""),
+        *Output, *Destination) : FString();
+    return French + FString::Printf(TEXT("Baked %d/%d.%s\n%s\nBackup: %s"), Pending.Num(), Meshes.Num(), *Notice, *Output, *Destination);
 }
 }
 
@@ -223,13 +233,15 @@ public:
         FToolMenuOwnerScoped Owner(this);
         auto& Section = UToolMenus::Get()->ExtendMenu("LevelEditor.MainMenu.Tools")->AddSection(
             "SoftBaking", FText::FromString(TEXT("Soft Baking")));
-        for (int32 Size : {0, 256, 512, 1024})
+        for (int32 Option : {0, 256, 512, 1024, -256, -512, -1024})
         {
-            const FString Title = Size ? FString::Printf(TEXT("Backup + Bake (%d px)"), Size) : TEXT("Analyze level");
-            Section.AddMenuEntry(*FString::Printf(TEXT("SoftBake%d"), Size), FText::FromString(Title),
-                FText::FromString(TEXT("Soft Baking | Static meshes")), FSlateIcon(),
-                FUIAction(FExecuteAction::CreateLambda([Size] {
-                    FMessageDialog::Open(EAppMsgType::Ok, FText::FromString(SoftBake::Run(!Size, Size, true)));
+            const int32 Size = FMath::Abs(Option);
+            const bool Direct = Option < 0;
+            const FString Title = Direct ? FString::Printf(TEXT("Sauvegarde + UV Direct expérimental / Backup + UV Direct (experimental, %d px)"), Size) : Size ? FString::Printf(TEXT("Sauvegarde + Bake / Backup + Bake (%d px)"), Size) : TEXT("Analyser le niveau / Analyze level");
+            Section.AddMenuEntry(*FString::Printf(TEXT("SoftBake%d"), Option), FText::FromString(Title),
+                FText::FromString(Direct ? TEXT("Éclairage diffus direct sans capture. Sans Lumen ni reflets. / Direct diffuse lighting without captures. No Lumen or reflections.") : TEXT("Maillages statiques / Static meshes")), FSlateIcon(),
+                FUIAction(FExecuteAction::CreateLambda([Size, Direct] {
+                    FMessageDialog::Open(EAppMsgType::Ok, FText::FromString(SoftBake::Run(!Size, Size, true, Direct)));
                 })));
         }
     }
@@ -270,9 +282,11 @@ bool FSoftBakingSmoke::RunTest(const FString&)
     if (!FEditorFileUtils::SaveMap(W, Source)) return false;
     const auto Original = FMD5Hash::HashFile(*Source);
     W->GetOutermost()->SetDirtyFlag(true);
-    TestTrue(TEXT("Dirty level blocked"), SoftBake::Run(false, 256, false).StartsWith(TEXT("Save the map")));
+    TestTrue(TEXT("Dirty level blocked"), SoftBake::Run(false, 256, false).Contains(TEXT("Save the map")));
     W->GetOutermost()->SetDirtyFlag(false);
-    const FString Report = SoftBake::Run(false, 256, false);
+    const bool Direct = FParse::Param(FCommandLine::Get(), TEXT("SoftBakingUV"));
+    if (Direct) TestTrue(TEXT("Directional shadow, point range, shadow toggle and spot cone"), SoftBake::CheckDirectShadow());
+    const FString Report = SoftBake::Run(false, 256, false, Direct);
     AddInfo(Report);
     if (!TestTrue(TEXT("Converted cube"), Report.StartsWith(TEXT("Baked 1/1")))) return false;
     FString Head, BackupPath;

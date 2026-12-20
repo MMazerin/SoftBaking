@@ -103,7 +103,7 @@ bool FSoftLab::RunTest(const FString&)
         if(!FEditorFileUtils::LoadMap(Source,false,false)) return false;
         FAssetCompilingManager::Get().FinishAllCompilation();
         const double Start=FPlatformTime::Seconds();
-        FString Report=SoftBake::Run(false,Size,false);
+        FString Report=SoftBake::Run(false,Size,false,FParse::Param(FCommandLine::Get(),TEXT("SoftBakingUV")));
         AddInfo(FString::Printf(TEXT("LAB %dpx %.2fs %s"),Size,FPlatformTime::Seconds()-Start,*Report));
         if(!Report.StartsWith(TEXT("Baked "))) return false;
         FString Head, BackupPath;

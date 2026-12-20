@@ -1,6 +1,91 @@
 # Soft Baking
 
-[Français](README.fr.md) · English | Unreal Engine 5 · Editor · **0.3.0 alpha**
+Français · [English](README.md#english) | Unreal Engine 5 · Éditeur · **0.4.0 alpha**
+
+Transformez les surfaces statiques opaques en matériaux Unlit dans une nouvelle carte. Les objets restent séparés et conservent leurs transformations, leur hiérarchie et leurs collisions. Chaque acteur converti reçoit une texture HDR et un matériau qui remplace localement ses matériaux d’origine. Les assets générés fonctionnent sans module Soft Baking à l’exécution.
+
+## Installation sous Windows
+
+1. Fermez Unreal Editor. Placez le dépôt dans `<Projet>/Plugins/SoftBaking`. Le descripteur doit se trouver directement dans ce dossier.
+2. Compilez la cible **Development Editor** du projet avec la chaîne C++ adaptée à votre version d’UE5. Pour un projet Blueprint, compilez le plugin séparément avec Unreal Automation Tool puis copiez le dossier obtenu dans `Plugins/SoftBaking`. Choisissez un **nouveau dossier vide hors du dépôt** pour la sortie.
+3. Activez **Soft Baking** dans **Édition → Plugins** et redémarrez.
+
+```powershell
+& "$Engine/Build/BatchFiles/RunUAT.bat" BuildPlugin "-Plugin=$PWD/SoftBaking.uplugin" "-Package=$Output" -TargetPlatforms=Win64
+```
+
+Définissez `$Engine` avec le chemin du dossier `Engine` et `$Output` avec le nouveau dossier de destination. Lancez la commande depuis une copie propre du dépôt. Chaque build du moteur nécessite ses propres binaires.
+
+## Convertir un niveau
+
+1. Commencez par une petite carte enregistrée sous `/Game`. Enregistrez tous les assets, quittez le mode jeu et attendez la fin du chargement des textures et des shaders. Le plugin bloque les niveaux avec World Partition, acteurs externes ou sous-niveaux en streaming.
+2. Ajoutez le **tag d’acteur** `SoftBakeSkip` aux objets ou lumières à préserver. Pensez aux surfaces animées, réfléchissantes ou déformées par le matériau.
+3. Ouvrez **Outils → Soft Baking → Analyze level**. Le décompte est provisoire. Seuls les acteurs Static Mesh natifs à mobilité statique et matériaux opaques simple face sont candidats. Les classes Blueprint, acteurs enfants et instances de végétation sont exclus.
+4. Choisissez **Backup + Bake** ou **Backup + UV Direct** en **256**, **512** ou **1024** pixels par objet. La résolution est fixe pour toute la conversion. Confirmez la destination.
+5. L’éditeur ouvre la copie. Si un candidat a été écarté ou qu’un composant possède encore un matériau éclairé ou inconnu, les lumières restent actives. Le journal de sortie liste les composants concernés. Sinon, vous pouvez masquer les composants racines de lumière des acteurs natifs dans la copie ou les conserver en mode hybride. Gardez les lumières pour les acteurs créés à l’exécution, les effets ou le brouillard qui échappent au contrôle des matériaux. L’environnement, l’éclairage global et le post-traitement restent inchangés.
+6. Retrouvez le résultat dans `/Game/SoftBaking/B_<UTC>_<id>/Baked`. Consultez le journal de sortie pour les objets écartés. Un arrêt ou une erreur peut laisser des assets partiels dans le dossier généré.
+
+## Sauvegarde et restauration
+
+Avant d’enregistrer la copie, le plugin duplique la carte sur disque et les fichiers associés reconnus, dont le paquet conventionnel `_BuiltData`, dans `Saved/SoftBaking/Backups/<UTC>_<id>/`. Il contrôle les tailles et les empreintes MD5 puis écrit `verified.txt` en dernier. En cas d’échec, la conversion s’arrête. Une carte nouvelle ou modifiée doit d’abord être enregistrée.
+
+Pour revenir en arrière, rouvrez la carte source. En cas de perte, fermez l’éditeur, conservez séparément les fichiers actuels et vérifiez le manifeste. Restaurez le lot à son chemin initial dans une **copie de travail** du projet. Ouvrez la carte et vérifiez ses références. La sauvegarde reste sur le disque du projet. Elle exclut les assets référencés, la configuration, les plugins et les changements non enregistrés. Conservez une sauvegarde indépendante du projet.
+
+## UV Direct · expérimental
+
+Dans **Outils → Soft Baking**, choisissez **Backup + UV Direct** à 256, 512 ou 1024 px. Commencez à 512 px sur un petit décor opaque à éclairage direct. La sauvegarde vérifiée, la copie du niveau, les exclusions et la protection des lumières sont communes aux deux modes. Le mode UV Direct ne bascule jamais automatiquement sur des captures.
+
+1. Le module MaterialBaking d’Unreal évalue la couleur de base, le métal et l’émission sur un carré UV0 par matériau. Cette étape utilise le GPU.
+2. Chaque texel des UV de lightmap du LOD0 retrouve sa position, sa normale interpolée et son matériau. Le CPU calcule la lumière diffuse des sources directionnelles, ponctuelles et spots visibles. Les sources mobiles sont figées dans leur état actuel.
+3. Un rayon par source teste les ombres dures contre les triangles opaques des composants Static Mesh ordinaires, statiques et visibles, sans dépendre des collisions. Un objet exclu peut projeter son ombre. Les Blueprints restent inchangés. Les résultats entièrement noirs sont écartés pour éviter les remplacements accidentels.
+
+**Limites.** Ce mode convient aux matériaux Default Lit simples. Il répète le carré UV0 et ne reproduit pas fidèlement les autres canaux, les couleurs de sommets, les coordonnées monde, les normales de texture, les déformations ou les expressions dépendantes de la vue. Il ne simule ni rebonds, ni Lumen, ni Skylight, ni sources rectangulaires, ni reflets spéculaires. Les métaux peuvent devenir très sombres. Les instances, la végétation masquée et les objets mobiles ne projettent pas d’ombres dans ce calcul. Le coût mémoire augmente avec les triangles et les matériaux distincts. Vérifiez le rendu avant toute extinction des lumières.
+
+Pour reproduire les tests ci-dessous avec UV Direct, ajoutez `-SoftBakingUV` à la commande de l’hôte temporaire. Le test du cube vérifie aussi l’occultation, la distance à la source, la désactivation des ombres et le cône du spot.
+
+## Backup + Bake · méthode par captures et limites
+
+Le plugin parcourt les triangles du LOD0 dans le canal UV de lightmap existant. Six captures temporaires fournissent la couleur HDR et la profondeur. Si au moins 0,1 % des pixels UV valides manquent, huit vues obliques du décor complet tentent de les récupérer avec leurs ombres. Une dernière passe isole le mesh pour combler les trous restants. Elle peut perdre les ombres d’autres objets. Chaque passe préserve les pixels déjà obtenus. Le journal distingue la scène, l’isolation et la dilatation. Les pixels obliques sont inclus dans le total de la scène.
+
+En mode hybride, utilisez le tag `SoftBakeSkip` sur les grandes surfaces qui doivent recevoir des ombres dynamiques, par exemple une pelouse sous des arbres. Ces surfaces conservent leurs matériaux et le plugin garde les lumières actives. Les caméras du niveau et le Sequencer n’interviennent pas dans le bake.
+
+Le plugin teste le centre et les huit coins de la boîte englobante contre les autres meshes candidats plus grands en utilisant les angles solides signés. Cette estimation suppose des volumes fermés avec normales orientées vers l’extérieur. Le plugin écarte les objets sans couverture initiale, les UV hors limites, les chevauchements détectés, les objets avec plus de 5 % de pixels manquants après récupération ou des trous après huit passes de dilatation. UE 5.0 à 5.3 utilisent une profondeur 16 bits et écartent les objets dont la sphère englobante dépasse 200 m de rayon.
+
+La méthode peut figer des reflets, perdre de la lumière indirecte et créer des coutures ou des débordements de couleur. Contrôlez les objets concaves, les parois fines, les autres LOD, les géométries de secours Nanite et l’exposition. Un objet déplacé conserve son ancien éclairage. Cette version ne génère pas d’UV, ne fusionne aucun mesh, ne désactive pas Lumen globalement et ne reproduit pas tout le rendu Lumen. Les textures et matériaux individuels peuvent augmenter la mémoire et le coût des appels de rendu. Mesurez le temps GPU et la mémoire sur votre scène avant exploitation.
+
+## Versions testées
+
+Compilation Win64 Development Editor et test des deux cubes réussis sous UE 5.0.3, 5.1.1, 5.2.1, 5.3.2, 5.4.4, 5.5.4, 5.6.1, 5.7.4, 5.8.4, 5.9.0. Pour les versions 5.3 à 5.6, les plugins tiers en conflit ont été exclus de l’environnement de compilation. Sous 5.1, le test a réussi puis l’hôte sans interface a dû être fermé séparément. Les performances en production restent à mesurer.
+
+## Vérification
+
+Sur un **HostProject** temporaire isolé généré par UAT, activez le plugin et lancez l’éditeur avec un périphérique graphique et les arguments suivants. Le test crée des cartes temporaires et change la carte active.
+
+```text
+-unattended -RenderOffscreen -SoftBakingScratch -ExecCmds="Automation RunTests SoftBaking.IsolatedCube" -TestExit="Automation Test Queue Empty"
+```
+
+Vérifiez le succès du test, une valeur HDR positive et un décompte de 1/1. Le test couvre aussi le refus d’une carte modifiée, le refus d’écraser une sauvegarde, l’intégrité du fichier source, un cube exclu et la réouverture des deux cartes.
+
+Sous UE 5.9, lancez `SoftBaking.StageLab` dans le même hôte temporaire. Le test enregistre des PNG dans Saved, recharge les trois résultats puis force temporairement l’extinction en mémoire pour comparaison. Sur un plateau de 17 objets, 13 des 14 candidats ont été convertis à chaque résolution. Le cube enfermé a été écarté. Un Blueprint, un objet mobile et un objet marqué ont conservé leurs matériaux. La protection maintient les lumières. À 512 px, la part des pixels UV récupérés en isolation est passée de 30,1 % à 18,2 % par rapport à la 0.2. La qualité peut varier selon les surfaces. Contrôlez les ombres à la résolution de diffusion.
+
+### Essai sur une scène d’architecture
+
+Sur une copie du modèle ArchVis d’UE 5.9, les acteurs Static Mesh natifs ont été réglés sur Static avant toute comparaison. La pelouse a reçu le tag `SoftBakeSkip` pour préserver les ombres des arbres. À 512 px, la 0.3 a converti 24 candidats sur 46, contre 17 pour la 0.2. Davantage de surfaces ont changé. L’écart absolu moyen RVB par rapport à la source est passé de 0,41 à 0,92 sur 255. Le meilleur compromis dépend du plan.
+
+Sur une RTX 5070 Ti, la médiane des durées GPU de la capture 1080p hors écran était de 2,209 ms avant et 2,201 ms après conversion en 0.3. Trois séries de 96 mesures par état ont été réalisées après chauffe. Cet écart reste dans la variabilité des mesures. L’essai porte sur une seule vue fixe dans l’éditeur et ne démontre aucun gain de FPS.
+
+### Résultats UV Direct · 0.4 alpha
+
+Sur le plateau UE 5.9, 13 candidats sur 14 sont convertis aux trois résolutions. À 512 px, l’écart absolu moyen RVB sur les 312 167 pixels non noirs de la référence passe de 15,33 à 12,54 sur 255 face aux captures 0.3 quand on force les lampes à zéro pour le diagnostic. En usage normal avec les lampes conservées, il passe de 2,15 à 2,29. Certaines ombres dures sont plus marquées.
+
+Sur la même copie ArchVis à 512 px, UV Direct convertit 20 objets sur 46. Un objet a des UV invalides et 25 produisent une texture entièrement noire. Ils gardent leurs matériaux et les lumières restent actives. L’écart moyen atteint 1,08 sur 255. La médiane GPU passe de 2,824 à 2,665 ms sur 288 captures 1080p par état, soit environ 5,6 % de moins. Une seule vue hors écran sur RTX 5070 Ti ne permet pas de prédire les FPS en jeu.
+
+---
+
+# English
+
+[Français](README.fr.md) · English | Unreal Engine 5 · Editor · **0.4.0 alpha**
 
 Turn opaque static props into individual Unlit surfaces in a new level. The source meshes, transforms, hierarchy, collisions and material assets stay shared. Each converted actor receives a separate HDR texture and a material override. No runtime plugin is required by these generated assets.
 
@@ -21,7 +106,7 @@ Set `$Engine` to the engine's `Engine` directory and `$Output` to the new destin
 1. Start with a small, saved map under `/Game`. Save all assets, stop PIE and let shaders and textures finish loading. World Partition, external actors and streaming levels are blocked.
 2. Add the **actor tag** `SoftBakeSkip` to props or native lights you want to preserve. Use it for moving, reflective, animated or vertex-displaced surfaces.
 3. Open **Tools → Soft Baking → Analyze level**. The count is provisional. The plugin considers native static mesh actors with static mobility and opaque, single-sided materials. Blueprint subclasses, child actors and instanced foliage are outside the conversion.
-4. Choose **Backup + Bake** at **256**, **512** or **1024** pixels per object. A single fixed size applies throughout the run. Confirm the new destination.
+4. Choose **Backup + Bake** or **Backup + UV Direct** at **256**, **512** or **1024** pixels per object. A single fixed size applies throughout the run. Confirm the new destination.
 5. The editor opens the copy. If any candidate was skipped or a component still has a lit or unknown material slot, lights stay on. The Output Log lists affected components. Otherwise you can hide native root light components in the copy or keep them for hybrid use. Keep lights for spawned actors, effects, fog or other dependencies the material scan cannot detect. Environment settings, GI and post-processing remain unchanged.
 6. Find the result in `/Game/SoftBaking/B_<UTC>_<id>/Baked`. Check the Output Log for skipped actors. Cancellation or an error can leave assets in this output folder.
 
@@ -31,7 +116,19 @@ Before Save As, the plugin copies the saved map and recognized adjacent package 
 
 Normally, reopen the original level. For recovery, close the editor, preserve the current files separately, verify the manifest and restore the matching set to the original path in a **working copy** of the project. Open the map and verify its references. The backup shares the project disk and excludes referenced assets, configuration, plugins and unsaved changes. Keep a separate project backup.
 
-## How it works and where it fails
+## UV Direct · experimental
+
+Select **Tools → Soft Baking → Backup + UV Direct** at 256, 512 or 1024 px. Start at 512 px on a small opaque set with direct lighting. Both modes use the same verified backup, map copy, exclusions and lighting guard. UV Direct never falls back to scene captures.
+
+1. Unreal’s MaterialBaking module evaluates base color, metallic and emission on one UV0 square per material. This step uses the GPU.
+2. Each LOD0 lightmap texel maps to a position, interpolated normal and material. The CPU computes diffuse lighting from visible directional, point and spot lights. Movable lights are frozen in their current state.
+3. One ray per light tests hard shadows against opaque triangles on ordinary visible static mesh components with static mobility. Collision is irrelevant. Excluded objects can cast shadows. Blueprints remain unchanged. Completely black results are skipped to avoid accidental replacements.
+
+**Limitations.** Use simple Default Lit materials. Sampling a repeating UV0 square cannot accurately reproduce other UV channels, vertex colors, world coordinates, normal maps, deformation or view-dependent expressions. There is no bounce lighting, Lumen, skylight, rectangular light or specular reflection contribution. Metals may become very dark. Instances, masked foliage and moving objects do not cast shadows in this calculation. Memory use grows with triangle and unique material counts. Inspect the result before disabling lights.
+
+To run the tests below in UV Direct mode, append `-SoftBakingUV` to the scratch host command. The cube test also checks occlusion, distance to the source, shadow disabling and spot cone rejection.
+
+## Backup + Bake · capture method and limitations
 
 The plugin rasterizes LOD0 triangles in the existing lightmap UV channel. It looks up HDR color and depth from six temporary scene captures per mesh. If at least 0.1% of valid UV texels are missing, eight diagonal views of the complete scene try to recover them with their shadows. An isolated pass fills remaining holes. It can miss shadows from other objects. Earlier samples are never overwritten by the next pass. The Output Log breaks down scene, isolated and dilated texels. Oblique samples are included in the scene total.
 
@@ -62,3 +159,9 @@ On UE 5.9, run `SoftBaking.StageLab` in the same disposable host. It saves PNGs 
 In a local UE 5.9 test using the ArchVis sample, native static mesh actors were set to Static in the test copy before all comparisons. The lawn was tagged `SoftBakeSkip` to preserve tree shadows. At 512 px, 0.3 converted 24 of 46 candidates versus 17 with 0.2. More surfaces changed, so the mean absolute RGB error against the source increased from 0.41 to 0.92 on a 0–255 scale. The best setting depends on the shot.
 
 On an RTX 5070 Ti, median GPU timestamps for the 1080p offscreen capture were 2.209 ms before and 2.201 ms after the 0.3 bake. Three batches of 96 samples per state were measured after warm-up. This small difference falls within run-to-run variation. These numbers cover one fixed view in the editor and do not establish an FPS improvement.
+
+### UV Direct results · 0.4 alpha
+
+On the UE 5.9 stage, 13 of 14 candidates convert at all three resolutions. At 512 px, mean absolute RGB error over the 312,167 nonblack reference pixels changes from 15.33 to 12.54 out of 255 compared with 0.3 captures when lights are forcibly disabled for diagnosis. In normal use with lights retained, it changes from 2.15 to 2.29. Some hard shadows are more pronounced.
+
+On the same ArchVis copy at 512 px, UV Direct converts 20 of 46 objects. One has invalid UVs and 25 produce completely black textures. They keep their materials and lights stay on. Mean error is 1.08 out of 255. Median GPU time changes from 2.824 to 2.665 ms over 288 captures at 1080p per state, about 5.6% lower. A single offscreen view on an RTX 5070 Ti cannot predict in-game FPS.

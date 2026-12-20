@@ -7,7 +7,7 @@ public class SoftBaking : ModuleRules
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
         PrivateDependencyModuleNames.AddRange(new[] {
             "Core", "CoreUObject", "Engine", "UnrealEd", "ToolMenus", "Slate",
-            "SlateCore", "AssetRegistry", "MaterialEditor", "RenderCore", "RHI"
+            "SlateCore", "AssetRegistry", "MaterialEditor", "RenderCore", "RHI", "MaterialBaking"
         });
     }
 }
