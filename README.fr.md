@@ -1,6 +1,6 @@
 # Soft Baking
 
-Français · [English](README.md#english) | Unreal Engine 5 · Éditeur · **0.4.0 alpha**
+Français · [English](README.md#english) | Unreal Engine 5 · Éditeur · **0.5.0 alpha**
 
 Transformez les surfaces statiques opaques en matériaux Unlit dans une nouvelle carte. Les objets restent séparés et conservent leurs transformations, leur hiérarchie et leurs collisions. Chaque acteur converti reçoit une texture HDR et un matériau qui remplace localement ses matériaux d’origine. Les assets générés fonctionnent sans module Soft Baking à l’exécution.
 
@@ -31,6 +31,18 @@ Avant d’enregistrer la copie, le plugin duplique la carte sur disque et les fi
 
 Pour revenir en arrière, rouvrez la carte source. En cas de perte, fermez l’éditeur, conservez séparément les fichiers actuels et vérifiez le manifeste. Restaurez le lot à son chemin initial dans une **copie de travail** du projet. Ouvrez la carte et vérifiez ses références. La sauvegarde reste sur le disque du projet. Elle exclut les assets référencés, la configuration, les plugins et les changements non enregistrés. Conservez une sauvegarde indépendante du projet.
 
+## Lumen GI · expérimental, UE 5.1 et versions ultérieures
+
+Dans **Outils → Soft Baking**, choisissez **Sauvegarde + Lumen GI / Backup + Lumen GI (512 px, alpha)**. Utilisez le rendu différé, Shader Model 6, Lumen pour l’illumination globale, les champs de distance des meshes et la qualité GI élevée ou supérieure. Redémarrez après modification des réglages du projet et attendez la compilation. Le plugin vérifie les principaux prérequis avant de créer la copie. Il ne modifie aucun réglage global. Le mode est absent sur UE 5.0.
+
+Cette variante du mode par captures demande l’éclairage indirect diffus à Lumen. Elle conserve un historique temporaire par mesh et lance cinq rendus de préparation à chaque changement de direction. Les vues de travail dépendent de la géométrie, jamais des caméras du niveau. Le plugin désactive les reflets Lumen dans ces vues. Il enregistre la couleur HDR complète dans les UV, sans séparer la contribution indirecte. UV Direct reste indépendant de Lumen.
+
+Le rendu est figé. Les traces écran, les vues isolées, les caches incomplets et les fuites de lumière peuvent créer des écarts. La préparation augmente le temps de bake et la mémoire GPU. Vérifiez le résultat dans la copie avant de couper les lumières. Les surfaces Unlit émissives peuvent influencer les objets encore éclairés si Lumen reste actif.
+
+Le test Lumen utilise UE 5.9.0, DirectX 12 et SM6. Les tests de compatibilité des autres versions utilisent UV Direct. Pour reproduire le test Lumen dans un HostProject temporaire configuré pour Lumen, ajoutez `-dx12 -sm6 -SoftBakingLumen` aux arguments de vérification, sans `-SoftBakingUV`. Le test StageLab se limite alors à 512 px. La référence de ce test est une capture standard, pas une référence photométrique Lumen.
+
+Sur le plateau de 17 objets, les deux modes par captures ont converti 13 candidats sur 14 à 512 px. Le bake a pris 20,11 s avec Lumen et 9,19 s sans Lumen dans ces deux essais. Images identiques avec lampes conservées. Après extinction forcée, les rendus diffèrent de 4,05 sur 255 en moyenne sur les pixels non noirs du témoin. Aucun gain de FPS démontré.
+
 ## UV Direct · expérimental
 
 Dans **Outils → Soft Baking**, choisissez **Backup + UV Direct** à 256, 512 ou 1024 px. Commencez à 512 px sur un petit décor opaque à éclairage direct. La sauvegarde vérifiée, la copie du niveau, les exclusions et la protection des lumières sont communes aux deux modes. Le mode UV Direct ne bascule jamais automatiquement sur des captures.
@@ -55,7 +67,7 @@ La méthode peut figer des reflets, perdre de la lumière indirecte et créer de
 
 ## Versions testées
 
-Compilation Win64 Development Editor et test des deux cubes réussis sous UE 5.0.3, 5.1.1, 5.2.1, 5.3.2, 5.4.4, 5.5.4, 5.6.1, 5.7.4, 5.8.4, 5.9.0. Pour les versions 5.3 à 5.6, les plugins tiers en conflit ont été exclus de l’environnement de compilation. Sous 5.1, le test a réussi puis l’hôte sans interface a dû être fermé séparément. Les performances en production restent à mesurer.
+Compilation Win64 Development Editor et test des deux cubes réussis sous UE 5.0.3, 5.1.1, 5.2.1, 5.3.2, 5.4.4, 5.5.4, 5.6.1, 5.7.4, 5.8.4, 5.9.0. Pour les versions 5.0, 5.1 et 5.3 à 5.7, les plugins tiers en conflit ont été exclus de l’environnement de compilation. Sous 5.1, le test a réussi puis l’hôte sans interface a dû être fermé séparément. Les performances en production restent à mesurer.
 
 ## Vérification
 

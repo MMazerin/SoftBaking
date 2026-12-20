@@ -1,4 +1,5 @@
 #include "CoreMinimal.h"
+#include "Misc/Paths.h"
 #include "Misc/SecureHash.h"
 #include "Misc/FileHelper.h"
 #include "HAL/FileManager.h"

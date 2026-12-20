@@ -1,4 +1,5 @@
 #include "CoreMinimal.h"
+#include "Modules/ModuleManager.h"
 #include "Engine/StaticMesh.h"
 #include "StaticMeshResources.h"
 #include "Components/StaticMeshComponent.h"
@@ -152,7 +153,7 @@ static bool Enclosed(UStaticMeshComponent* Mesh, const TArray<UStaticMeshCompone
 }
 
 bool Capture(UStaticMeshComponent* Mesh, const TArray<UStaticMeshComponent*>& Scene,
-    int32 Size, TArray<FFloat16Color>& Pixels, FString& Reason, FDirectScene* Direct)
+    int32 Size, TArray<FFloat16Color>& Pixels, FString& Reason, FDirectScene* Direct, bool Lumen)
 {
     TArray<FSample> Samples;
     Reason = TEXT("dans un autre solide / inside another solid");
@@ -184,6 +185,16 @@ bool Capture(UStaticMeshComponent* Mesh, const TArray<UStaticMeshComponent*>& Sc
         Camera->bCaptureEveryFrame = false;
         Camera->bCaptureOnMovement = false;
         Camera->ShowFlags.SetDynamicShadows(true);
+        if (Lumen)
+        {
+            Camera->bAlwaysPersistRenderingState = true;
+            Camera->PostProcessBlendWeight = 1.f;
+            auto& PP = Camera->PostProcessSettings;
+            PP.bOverride_DynamicGlobalIlluminationMethod = true;
+            PP.DynamicGlobalIlluminationMethod = EDynamicGlobalIlluminationMethod::Lumen;
+            PP.bOverride_ReflectionMethod = true;
+            PP.ReflectionMethod = EReflectionMethod::None;
+        }
         Camera->CaptureSource = SCS_SceneColorSceneDepth;
         Camera->TextureTarget = Target.Get();
         Camera->FOVAngle = 60;
@@ -224,6 +235,12 @@ bool Capture(UStaticMeshComponent* Mesh, const TArray<UStaticMeshComponent*>& Sc
                 const FVector Eye = Mesh->Bounds.Origin - Forward * (Radius * 2.25);
                 const FQuat Rotation = Forward.Rotation().Quaternion();
                 Camera->SetWorldLocationAndRotation(Eye, Rotation);
+                if (Lumen)
+                {
+                    Camera->bCameraCutThisFrame = true;
+                    // Rebuild temporal history for each direction without moving level cameras.
+                    for (int32 Warm = 0; Warm < 5; ++Warm) Camera->CaptureScene();
+                }
                 Camera->CaptureScene();
                 TArray<FLinearColor> Frame;
                 if (!Target->GameThread_GetRenderTargetResource()->ReadLinearColorPixels(

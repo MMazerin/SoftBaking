@@ -99,11 +99,13 @@ bool FSoftLab::RunTest(const FString&)
     W=GEditor->GetEditorWorldContext().World();
     if(!SnapshotSB(W,TEXT("Reference.png"),Before)) return false;
     FString Previous;
+    const bool Lumen = FParse::Param(FCommandLine::Get(),TEXT("SoftBakingLumen"));
     for(int32 Size:{256,512,1024}){
+        if (Lumen && Size != 512) continue;
         if(!FEditorFileUtils::LoadMap(Source,false,false)) return false;
         FAssetCompilingManager::Get().FinishAllCompilation();
         const double Start=FPlatformTime::Seconds();
-        FString Report=SoftBake::Run(false,Size,false,FParse::Param(FCommandLine::Get(),TEXT("SoftBakingUV")));
+        FString Report=SoftBake::Run(false,Size,false,FParse::Param(FCommandLine::Get(),TEXT("SoftBakingUV")),Lumen);
         AddInfo(FString::Printf(TEXT("LAB %dpx %.2fs %s"),Size,FPlatformTime::Seconds()-Start,*Report));
         if(!Report.StartsWith(TEXT("Baked "))) return false;
         FString Head, BackupPath;

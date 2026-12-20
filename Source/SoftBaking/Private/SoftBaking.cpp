@@ -1,4 +1,5 @@
 #include "CoreMinimal.h"
+#include "HAL/IConsoleManager.h"
 #include "ToolMenus.h"
 #include "Editor.h"
 #include "FileHelpers.h"
@@ -30,7 +31,7 @@ bool CheckDirectShadow();
 #endif
 TSharedPtr<FDirectScene> BuildDirect(UWorld* W);
 bool Capture(UStaticMeshComponent* Mesh, const TArray<UStaticMeshComponent*>& Scene,
-    int32 Size, TArray<FFloat16Color>& Pixels, FString& Reason, FDirectScene* Direct);
+    int32 Size, TArray<FFloat16Color>& Pixels, FString& Reason, FDirectScene* Direct, bool Lumen);
 bool Backup(const FString& Map, const FString& Destination, const FString& Package);
 
 static bool SaveAsset(UObject* Asset)
@@ -124,7 +125,7 @@ static int32 LightingDependencies(UWorld* W)
     return Count;
 }
 
-static FString Run(bool Analyze, int32 Size, bool Interactive, bool Direct = false)
+static FString Run(bool Analyze, int32 Size, bool Interactive, bool Direct = false, bool Lumen = false)
 {
     if (!GEditor || GEditor->PlayWorld) return TEXT("Arrêtez le mode jeu avant de lancer Soft Baking.\nStop PIE before running Soft Baking.");
     UWorld* W = GEditor->GetEditorWorldContext().World();
@@ -137,6 +138,22 @@ static FString Run(bool Analyze, int32 Size, bool Interactive, bool Direct = fal
     if (Analyze || Count == 0) return FString::Printf(TEXT("%d candidat(s). UV et visibilité vérifiés pendant le bake.\n%d candidate(s). UV and visibility checks run during baking."), Count, Count);
     if (!Package.StartsWith(TEXT("/Game/")) || Source->IsDirty() || GUsingNullRHI)
         return TEXT("Enregistrez la carte sous /Game et utilisez un périphérique graphique.\nSave the map under /Game and use a graphics device.");
+#if ENGINE_MINOR_VERSION >= 1
+    if (Lumen)
+    {
+        auto Enabled = [](const TCHAR* Name)
+        {
+            auto* V = IConsoleManager::Get().FindConsoleVariable(Name);
+            return V && V->GetInt() == 1;
+        };
+        if (Direct || !Enabled(TEXT("r.DynamicGlobalIlluminationMethod")) ||
+            !Enabled(TEXT("r.Lumen.DiffuseIndirect.Allow")) || !Enabled(TEXT("r.GenerateMeshDistanceFields")) ||
+            GMaxRHIFeatureLevel < ERHIFeatureLevel::SM6)
+            return TEXT("Activez Lumen GI, les champs de distance, SM6 et la qualité GI élevée.\nEnable Lumen GI, mesh distance fields, SM6 and High GI quality.");
+    }
+#else
+    if (Lumen) return TEXT("UE 5.1+ requis / UE 5.1+ required");
+#endif
     const FString Map = FPackageName::LongPackageNameToFilename(Package, TEXT(".umap"));
     const FString Id = FDateTime::UtcNow().ToString(TEXT("%Y%m%d_%H%M%S_")) + FGuid::NewGuid().ToString().Left(8);
     const FString Folder = TEXT("/Game/SoftBaking/B_") + Id;
@@ -169,7 +186,7 @@ static FString Run(bool Analyze, int32 Size, bool Interactive, bool Direct = fal
         Progress.EnterProgressFrame(1, FText::FromString(C->GetOwner()->GetActorLabel()));
         TArray<FFloat16Color> Pixels;
         FString Reason;
-        if (!Capture(C, Meshes, Size, Pixels, Reason, Scene.Get()))
+        if (!Capture(C, Meshes, Size, Pixels, Reason, Scene.Get(), Lumen))
         {
             UE_LOG(LogTemp, Display, TEXT("Soft Baking — objet ignoré / skipped %s: %s"), *C->GetOwner()->GetActorLabel(), *Reason);
             continue;
@@ -233,15 +250,20 @@ public:
         FToolMenuOwnerScoped Owner(this);
         auto& Section = UToolMenus::Get()->ExtendMenu("LevelEditor.MainMenu.Tools")->AddSection(
             "SoftBaking", FText::FromString(TEXT("Soft Baking")));
-        for (int32 Option : {0, 256, 512, 1024, -256, -512, -1024})
+        TArray<int32> Options = {0, 256, 512, 1024, -256, -512, -1024};
+#if ENGINE_MINOR_VERSION >= 1
+        Options.Add(1512);
+#endif
+        for (int32 Option : Options)
         {
-            const int32 Size = FMath::Abs(Option);
+            const bool Lumen = Option == 1512;
+            const int32 Size = Lumen ? 512 : FMath::Abs(Option);
             const bool Direct = Option < 0;
-            const FString Title = Direct ? FString::Printf(TEXT("Sauvegarde + UV Direct expérimental / Backup + UV Direct (experimental, %d px)"), Size) : Size ? FString::Printf(TEXT("Sauvegarde + Bake / Backup + Bake (%d px)"), Size) : TEXT("Analyser le niveau / Analyze level");
+            const FString Title = Lumen ? TEXT("Sauvegarde + Lumen GI / Backup + Lumen GI (512 px, alpha)") : Direct ? FString::Printf(TEXT("Sauvegarde + UV Direct expérimental / Backup + UV Direct (experimental, %d px)"), Size) : Size ? FString::Printf(TEXT("Sauvegarde + Bake / Backup + Bake (%d px)"), Size) : TEXT("Analyser le niveau / Analyze level");
             Section.AddMenuEntry(*FString::Printf(TEXT("SoftBake%d"), Option), FText::FromString(Title),
-                FText::FromString(Direct ? TEXT("Éclairage diffus direct sans capture. Sans Lumen ni reflets. / Direct diffuse lighting without captures. No Lumen or reflections.") : TEXT("Maillages statiques / Static meshes")), FSlateIcon(),
-                FUIAction(FExecuteAction::CreateLambda([Size, Direct] {
-                    FMessageDialog::Open(EAppMsgType::Ok, FText::FromString(SoftBake::Run(!Size, Size, true, Direct)));
+                FText::FromString(Lumen ? TEXT("Capture des rebonds diffus, sans reflets Lumen / Capture diffuse bounces without Lumen reflections") : Direct ? TEXT("Éclairage diffus direct sans capture. Sans Lumen ni reflets. / Direct diffuse lighting without captures. No Lumen or reflections.") : TEXT("Maillages statiques / Static meshes")), FSlateIcon(),
+                FUIAction(FExecuteAction::CreateLambda([Size, Direct, Lumen] {
+                    FMessageDialog::Open(EAppMsgType::Ok, FText::FromString(SoftBake::Run(!Size, Size, true, Direct, Lumen)));
                 })));
         }
     }
@@ -286,7 +308,7 @@ bool FSoftBakingSmoke::RunTest(const FString&)
     W->GetOutermost()->SetDirtyFlag(false);
     const bool Direct = FParse::Param(FCommandLine::Get(), TEXT("SoftBakingUV"));
     if (Direct) TestTrue(TEXT("Directional shadow, point range, shadow toggle and spot cone"), SoftBake::CheckDirectShadow());
-    const FString Report = SoftBake::Run(false, 256, false, Direct);
+    const FString Report = SoftBake::Run(false, 256, false, Direct, FParse::Param(FCommandLine::Get(), TEXT("SoftBakingLumen")));
     AddInfo(Report);
     if (!TestTrue(TEXT("Converted cube"), Report.StartsWith(TEXT("Baked 1/1")))) return false;
     FString Head, BackupPath;
