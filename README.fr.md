@@ -1,6 +1,6 @@
 # Soft Baking
 
-Français · [English](README.md) | Unreal Engine 5 · Éditeur · **0.1.0 alpha**
+Français · [English](README.md) | Unreal Engine 5 · Éditeur · **0.2.0 alpha**
 
 Transformez les surfaces statiques opaques en matériaux Unlit dans une nouvelle carte. Les objets restent séparés et conservent leurs transformations, leur hiérarchie et leurs collisions. Chaque acteur converti reçoit une texture HDR et un matériau qui remplace localement ses matériaux d’origine. Les assets générés fonctionnent sans module Soft Baking à l’exécution.
 
@@ -22,7 +22,7 @@ Définissez `$Engine` avec le chemin du dossier `Engine` et `$Output` avec le no
 2. Ajoutez le **tag d’acteur** `SoftBakeSkip` aux objets ou lumières à préserver. Pensez aux surfaces animées, réfléchissantes ou déformées par le matériau.
 3. Ouvrez **Outils → Soft Baking → Analyze level**. Le décompte est provisoire. Seuls les acteurs Static Mesh natifs à mobilité statique et matériaux opaques simple face sont candidats. Les classes Blueprint, acteurs enfants et instances de végétation sont exclus.
 4. Choisissez **Backup + Bake** en **256**, **512** ou **1024** pixels par objet. La résolution est fixe pour toute la conversion. Confirmez la destination.
-5. L’éditeur ouvre la copie. Après la capture, choisissez **Non** pour conserver les lumières en mode hybride ou **Oui** pour masquer les composants racines de lumière des acteurs natifs dans la copie. Les objets exclus peuvent alors s’assombrir. Les lumières Blueprint, l’environnement, l’éclairage global et le post-traitement peuvent encore agir sur la scène.
+5. L’éditeur ouvre la copie. Si un candidat a été écarté ou qu’un composant possède encore un matériau éclairé ou inconnu, les lumières restent actives. Le journal de sortie liste les composants concernés. Sinon, vous pouvez masquer les composants racines de lumière des acteurs natifs dans la copie ou les conserver en mode hybride. Gardez les lumières pour les acteurs créés à l’exécution, les effets ou le brouillard qui échappent au contrôle des matériaux. L’environnement, l’éclairage global et le post-traitement restent inchangés.
 6. Retrouvez le résultat dans `/Game/SoftBaking/B_<UTC>_<id>/Baked`. Consultez le journal de sortie pour les objets écartés. Un arrêt ou une erreur peut laisser des assets partiels dans le dossier généré.
 
 ## Sauvegarde et restauration
@@ -33,13 +33,15 @@ Pour revenir en arrière, rouvrez la carte source. En cas de perte, fermez l’�
 
 ## Méthode et limites
 
-Six captures temporaires autour de chaque objet enregistrent la couleur HDR et la profondeur. Le plugin projette ces données dans le canal UV de lightmap existant du LOD0. Il écarte les UV hors limites, les chevauchements détectés, les objets avec plus de 5 % de pixels manquants ou des trous après huit passes de dilatation. Il ne consulte jamais les caméras du niveau ni le Sequencer. UE 5.0 à 5.3 utilisent une profondeur 16 bits et écartent les objets dont la sphère englobante dépasse 200 m de rayon.
+Le plugin parcourt les triangles du LOD0 dans le canal UV de lightmap existant. Six captures temporaires par objet fournissent la couleur HDR et la profondeur. Si des pixels UV manquent, une seconde passe isole le mesh et comble uniquement les trous. Elle préserve les échantillons de la première passe mais peut perdre certaines ombres portées. Le journal indique le nombre de pixels issus de chaque passe et du remplissage des bords. Le plugin ne consulte jamais les caméras du niveau ni le Sequencer.
+
+Le plugin teste le centre et les huit coins de la boîte englobante contre les autres meshes candidats plus grands en utilisant les angles solides signés. Cette estimation suppose des volumes fermés avec normales orientées vers l’extérieur. Le plugin écarte les objets sans couverture initiale, les UV hors limites, les chevauchements détectés, les objets avec plus de 5 % de pixels manquants après récupération ou des trous après huit passes de dilatation. UE 5.0 à 5.3 utilisent une profondeur 16 bits et écartent les objets dont la sphère englobante dépasse 200 m de rayon.
 
 La méthode peut figer des reflets, perdre de la lumière indirecte et créer des coutures ou des débordements de couleur. Contrôlez les objets concaves, les parois fines, les autres LOD, les géométries de secours Nanite et l’exposition. Un objet déplacé conserve son ancien éclairage. Cette version ne génère pas d’UV, ne fusionne aucun mesh, ne désactive pas Lumen globalement et ne reproduit pas tout le rendu Lumen. Les textures et matériaux individuels peuvent augmenter la mémoire et le coût des appels de rendu. Mesurez le temps GPU et la mémoire sur votre scène avant exploitation.
 
 ## Versions testées
 
-Compilation Win64 Development Editor et test des deux cubes réussis sous UE 5.0.3, 5.1.1, 5.2.1, 5.3.2, 5.4.4, 5.5.4, 5.6.1, 5.7.4, 5.8.4, 5.9.0. Pour les versions 5.3 à 5.6, les plugins tiers en conflit ont été exclus de l’environnement de compilation. Sous 5.1, le test a réussi puis l’hôte sans interface a dû être fermé séparément. La fidélité visuelle et les performances en production restent à mesurer.
+Compilation Win64 Development Editor et test des deux cubes réussis sous UE 5.0.3, 5.1.1, 5.2.1, 5.3.2, 5.4.4, 5.5.4, 5.6.1, 5.7.4, 5.8.4, 5.9.0. Pour les versions 5.3 à 5.6, les plugins tiers en conflit ont été exclus de l’environnement de compilation. Sous 5.1, le test a réussi puis l’hôte sans interface a dû être fermé séparément. Les performances en production restent à mesurer.
 
 ## Vérification
 
@@ -50,3 +52,5 @@ Sur un **HostProject** temporaire isolé généré par UAT, activez le plugin et
 ```
 
 Vérifiez le succès du test, une valeur HDR positive et un décompte de 1/1. Le test couvre aussi le refus d’une carte modifiée, le refus d’écraser une sauvegarde, l’intégrité du fichier source, un cube exclu et la réouverture des deux cartes.
+
+Sous UE 5.9, lancez `SoftBaking.StageLab` dans le même hôte temporaire pour le test de régression. Il enregistre des PNG dans Saved, recharge les trois résultats puis force temporairement l’extinction en mémoire pour comparaison. Sur un plateau synthétique de 17 objets séparés, 13 des 14 candidats ont été convertis à chaque résolution. Le cube enfermé a été écarté. Un Blueprint, un objet mobile et un objet marqué ont conservé leurs matériaux. La protection maintient les lumières. À 512 px, en forçant leur extinction, 9,79 % des pixels initialement non noirs sont presque noirs, contre 99,67 % en 0.1.0. Cette vue mesure l’assombrissement. Elle ne permet pas de conclure sur la fidélité des couleurs ou les performances.

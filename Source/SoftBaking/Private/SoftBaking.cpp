@@ -24,7 +24,8 @@
 
 namespace SoftBake
 {
-bool Capture(UStaticMeshComponent* Mesh, int32 Size, TArray<FFloat16Color>& Pixels);
+bool Capture(UStaticMeshComponent* Mesh, const TArray<UStaticMeshComponent*>& Scene,
+    int32 Size, TArray<FFloat16Color>& Pixels, FString& Reason);
 bool Backup(const FString& Map, const FString& Destination, const FString& Package);
 
 static bool SaveAsset(UObject* Asset)
@@ -88,6 +89,36 @@ static TArray<UStaticMeshComponent*> Candidates(UWorld* W)
     return Result;
 }
 
+// Count unconverted surfaces in the whole level, including Blueprint components.
+// Unknown material slots are treated conservatively. Do not rely on candidate count.
+static int32 LightingDependencies(UWorld* W)
+{
+    int32 Count = 0;
+    for (TActorIterator<AActor> It(W); It; ++It)
+    {
+        if (It->IsEditorOnly()) continue;
+        TInlineComponentArray<UPrimitiveComponent*> Primitives;
+        It->GetComponents(Primitives);
+        for (auto* C : Primitives)
+        {
+            if (C->IsEditorOnly()) continue;
+            const int32 Slots = C->GetNumMaterials();
+            for (int32 I = 0; I < Slots; ++I)
+            {
+                auto* M = C->GetMaterial(I);
+                if (!M || !M->GetShadingModels().HasOnlyShadingModel(MSM_Unlit))
+                {
+                    ++Count;
+                    UE_LOG(LogTemp, Display, TEXT("Soft Baking retains lights for %s / %s"),
+                        *It->GetActorLabel(), *C->GetName());
+                    break;
+                }
+            }
+        }
+    }
+    return Count;
+}
+
 static FString Run(bool Analyze, int32 Size, bool Interactive)
 {
     if (!GEditor || GEditor->PlayWorld) return TEXT("Stop PIE before running Soft Baking.");
@@ -130,9 +161,10 @@ static FString Run(bool Analyze, int32 Size, bool Interactive)
         if (Progress.ShouldCancel()) return TEXT("Cancelled before assignment. Partial assets may remain.");
         Progress.EnterProgressFrame(1, FText::FromString(C->GetOwner()->GetActorLabel()));
         TArray<FFloat16Color> Pixels;
-        if (!Capture(C, Size, Pixels))
+        FString Reason;
+        if (!Capture(C, Meshes, Size, Pixels, Reason))
         {
-            UE_LOG(LogTemp, Display, TEXT("Soft Baking skipped UV/depth: %s"), *C->GetOwner()->GetActorLabel());
+            UE_LOG(LogTemp, Display, TEXT("Soft Baking skipped %s: %s"), *C->GetOwner()->GetActorLabel(), *Reason);
             continue;
         }
         UMaterial* M = WriteSurface(Folder / FString::Printf(TEXT("M_%05d"), ++Index),
@@ -147,8 +179,10 @@ static FString Run(bool Analyze, int32 Size, bool Interactive)
         for (int32 I = 0; I < Pair.Key->GetNumMaterials(); ++I)
             Pair.Key->SetMaterial(I, Pair.Value);
     }
-    if (Pending.Num() && Interactive && FMessageDialog::Open(EAppMsgType::YesNo, FText::FromString(
-        FString::Printf(TEXT("Converted %d/%d candidates. Disable native light actors in the copy? Excluded objects and Blueprints can lose lighting. Choose No for hybrid mode."), Pending.Num(), Meshes.Num()))) == EAppReturnType::Yes)
+    const int32 Remaining = LightingDependencies(W);
+    const bool Locked = Remaining > 0 || Pending.Num() != Count || Pending.Num() != Meshes.Num();
+    if (!Locked && Pending.Num() && Interactive && FMessageDialog::Open(EAppMsgType::YesNo, FText::FromString(
+        FString::Printf(TEXT("Converted %d/%d candidates. Disable native light actors in the copy? No lit material slots detected. Dynamic or spawned objects may still need lights."), Pending.Num(), Meshes.Num()))) == EAppReturnType::Yes)
     {
         for (TActorIterator<AActor> It(W); It; ++It)
         {
@@ -162,7 +196,9 @@ static FString Run(bool Analyze, int32 Size, bool Interactive)
         }
     }
     if (!FEditorFileUtils::SaveMap(W, File)) return TEXT("Final save failed. Inspect the open copy.");
-    return FString::Printf(TEXT("Baked %d/%d.\n%s\nBackup: %s"), Pending.Num(), Meshes.Num(), *Output, *Destination);
+    const FString Notice = Locked ? FString::Printf(
+        TEXT("\nLights kept: %d potentially lit components or incomplete bake. See Output Log."), Remaining) : FString();
+    return FString::Printf(TEXT("Baked %d/%d.%s\n%s\nBackup: %s"), Pending.Num(), Meshes.Num(), *Notice, *Output, *Destination);
 }
 }
 
@@ -273,7 +309,12 @@ bool FSoftBakingSmoke::RunTest(const FString&)
         if (Baked) ++Unlit;
         else if (It->ActorHasTag(TEXT("SoftBakeSkip"))) ++Lit;
     }
+    TestTrue(TEXT("Lighting guard for excluded cube"), SoftBake::LightingDependencies(W) > 0);
     TestTrue(TEXT("Separate persisted meshes and skip tag"), Lit == 1 && Unlit == 1);
     return true;
 }
+#endif
+
+#if WITH_DEV_AUTOMATION_TESTS && ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 9
+#include "StageTest.inl"
 #endif

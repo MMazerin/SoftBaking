@@ -1,6 +1,6 @@
 # Soft Baking
 
-[Français](README.fr.md) · English | Unreal Engine 5 · Editor · **0.1.0 alpha**
+[Français](README.fr.md) · English | Unreal Engine 5 · Editor · **0.2.0 alpha**
 
 Turn opaque static props into individual Unlit surfaces in a new level. The source meshes, transforms, hierarchy, collisions and material assets stay shared. Each converted actor receives a separate HDR texture and a material override. No runtime plugin is required by these generated assets.
 
@@ -22,7 +22,7 @@ Set `$Engine` to the engine's `Engine` directory and `$Output` to the new destin
 2. Add the **actor tag** `SoftBakeSkip` to props or native lights you want to preserve. Use it for moving, reflective, animated or vertex-displaced surfaces.
 3. Open **Tools → Soft Baking → Analyze level**. The count is provisional. The plugin considers native static mesh actors with static mobility and opaque, single-sided materials. Blueprint subclasses, child actors and instanced foliage are outside the conversion.
 4. Choose **Backup + Bake** at **256**, **512** or **1024** pixels per object. A single fixed size applies throughout the run. Confirm the new destination.
-5. The editor opens the copy. After capture, choose **No** to keep lights for hybrid scenes or **Yes** to hide native root light components in the copy. This can darken excluded objects. Blueprint lights, environment settings, GI and post-processing can still affect the scene.
+5. The editor opens the copy. If any candidate was skipped or a component still has a lit or unknown material slot, lights stay on. The Output Log lists affected components. Otherwise you can hide native root light components in the copy or keep them for hybrid use. Keep lights for spawned actors, effects, fog or other dependencies the material scan cannot detect. Environment settings, GI and post-processing remain unchanged.
 6. Find the result in `/Game/SoftBaking/B_<UTC>_<id>/Baked`. Check the Output Log for skipped actors. Cancellation or an error can leave assets in this output folder.
 
 ## Backup and recovery
@@ -33,13 +33,15 @@ Normally, reopen the original level. For recovery, close the editor, preserve th
 
 ## How it works and where it fails
 
-Six temporary scene captures around each object record HDR color and depth. The plugin projects those samples into the existing LOD0 lightmap UV channel. It rejects out-of-range UVs, detected overlaps, more than 5% missing coverage or holes left after eight dilation passes. Level cameras and Sequencer are never used. UE 5.0–5.3 use half-float depth and skip bounds radii over 200 m.
+The plugin rasterizes LOD0 triangles in the existing lightmap UV channel. It looks up HDR color and depth from six temporary scene captures per mesh. If some UV texels are missing, a second pass isolates this mesh and only fills holes. This preserves first-pass samples but may lose cast shadows in recovered areas. The Output Log reports counts from each pass and padding. No level cameras or Sequencer data are used.
+
+A containment check tests the centre and corners of the object bounds against larger candidate meshes using signed solid angles. It is a heuristic for closed, outward-facing solids. Objects with no initial coverage, invalid UVs, detected overlaps, over 5% missing coverage after recovery or holes after eight dilation passes are skipped. UE 5.0–5.3 use half-float depth and skip bounds radii over 200 m.
 
 This approximation can freeze reflections, miss indirect lighting or produce seams and color bleed. Check concave objects, thin surfaces, other LODs, Nanite fallback geometry and exposure. Moving a baked object leaves its captured lighting fixed. The plugin does not generate UVs, merge meshes, disable Lumen globally or reproduce a complete Lumen render. Individual textures and materials may raise memory and draw costs. Compare GPU time and memory on your target scene before deployment.
 
 ## Tested builds
 
-The Win64 Development Editor build and the two-cube conversion test passed on UE 5.0.3, 5.1.1, 5.2.1, 5.3.2, 5.4.4, 5.5.4, 5.6.1, 5.7.4, 5.8.4, 5.9.0. For 5.3–5.6 the build environment excluded conflicting third-party plugins. The 5.1 test reported success but the unattended host had to be closed separately. No production performance benchmark or visual comparison has been completed.
+The Win64 Development Editor build and the two-cube conversion test passed on UE 5.0.3, 5.1.1, 5.2.1, 5.3.2, 5.4.4, 5.5.4, 5.6.1, 5.7.4, 5.8.4, 5.9.0. For 5.3–5.6 the build environment excluded conflicting third-party plugins. The 5.1 test reported success but the unattended host had to be closed separately. Production performance has not been measured.
 
 ## Verification
 
@@ -50,3 +52,5 @@ In an isolated UAT **HostProject** with the plugin enabled, run the editor with 
 ```
 
 Check for a successful test, a positive HDR peak and a converted count of 1/1. The test also covers a dirty map, refusal to overwrite a backup, source file integrity, a skipped cube and reloading both levels.
+
+On UE 5.9, run `SoftBaking.StageLab` in the same disposable host for the regression scene. It saves PNGs in the host's Saved directory, reloads the three results and temporarily forces lights off in memory for comparison. On a synthetic stage with 17 separate props, 13 of 14 candidates converted at each size. The enclosed cube was skipped. A Blueprint, a movable object and a tagged prop kept their materials. The guard retained the lights. When forced off at 512 px, 9.79% of initially nonblack pixels were near black, compared with 99.67% in 0.1.0. This single view measures darkening, not color accuracy or performance.

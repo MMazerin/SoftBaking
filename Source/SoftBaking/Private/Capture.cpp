@@ -16,6 +16,7 @@ struct FSample
     FVector Point = FVector::ZeroVector;
     FVector Normal = FVector::ZeroVector;
     double Score = -1;
+    bool Recovered = false;
 };
 
 // LOD0 render vertices contain generated lightmap UVs as well as authored channels.
@@ -65,11 +66,61 @@ static bool Rasterize(UStaticMeshComponent* Mesh, int32 Size, TArray<FSample>& S
     return Used > 0;
 }
 
-bool Capture(UStaticMeshComponent* Mesh, int32 Size, TArray<FFloat16Color>& Pixels)
+// A capture inside a closed solid can see the subject through the back faces.
+// Check the signed solid angle at the subject's centre and eight AABB corners.
+// Use local coordinates and orient each face with its authored normals.
+static bool Inside(const FStaticMeshLODResources& LOD, const FVector& P)
+{
+    const auto& VB = LOD.VertexBuffers;
+    const auto Indices = LOD.IndexBuffer.GetArrayView();
+    double Angle = 0;
+    for (int32 I = 0; I + 2 < Indices.Num(); I += 3)
+    {
+        const FVector A = FVector(VB.PositionVertexBuffer.VertexPosition(Indices[I])) - P;
+        const FVector B = FVector(VB.PositionVertexBuffer.VertexPosition(Indices[I+1])) - P;
+        const FVector C = FVector(VB.PositionVertexBuffer.VertexPosition(Indices[I+2])) - P;
+        const FVector N = (B - A) ^ (C - A);
+        if (N.IsNearlyZero()) continue;
+        const double X = A.Size(), Y = B.Size(), Z = C.Size();
+        if (FMath::Min3(X, Y, Z) < .001) return false;
+        const FVector TangentZ = FVector(VB.StaticMeshVertexBuffer.VertexTangentZ(Indices[I]));
+        const double Sign = (N | TangentZ) < 0 ? -1. : 1.;
+        Angle += 2. * FMath::Atan2(Sign * (A | N), X*Y*Z + (A|B)*Z + (B|C)*X + (C|A)*Y);
+    }
+    return FMath::Abs(Angle - 4. * PI) < .01;
+}
+
+static bool Enclosed(UStaticMeshComponent* Mesh, const TArray<UStaticMeshComponent*>& Scene)
+{
+    const FBox Box = Mesh->Bounds.GetBox();
+    for (auto* Other : Scene)
+    {
+        if (Other == Mesh || !Other->Bounds.GetBox().IsInside(Box)) continue;
+        const auto& LOD = Other->GetStaticMesh()->GetRenderData()->LODResources[0];
+        const FTransform& Transform = Other->GetComponentTransform();
+        if (!Inside(LOD, Transform.InverseTransformPosition(Box.GetCenter()))) continue;
+        bool All = true;
+        for (int32 I = 0; I < 8 && All; ++I)
+        {
+            const FVector Corner(I & 1 ? Box.Max.X : Box.Min.X, I & 2 ? Box.Max.Y : Box.Min.Y,
+                I & 4 ? Box.Max.Z : Box.Min.Z);
+            All = Inside(LOD, Transform.InverseTransformPosition(Corner));
+        }
+        if (All) return true;
+    }
+    return false;
+}
+
+bool Capture(UStaticMeshComponent* Mesh, const TArray<UStaticMeshComponent*>& Scene,
+    int32 Size, TArray<FFloat16Color>& Pixels, FString& Reason)
 {
     TArray<FSample> Samples;
+    Reason = TEXT("inside another solid");
+    if (Enclosed(Mesh, Scene)) return false;
+    Reason = TEXT("invalid or overlapping UVs");
     if (!Rasterize(Mesh, Size, Samples)) return false;
 
+    Reason = TEXT("depth range or render readback");
     const int32 Width = Size * 2;
     TStrongObjectPtr<UTextureRenderTarget2D> Target(NewObject<UTextureRenderTarget2D>());
 #if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 4
@@ -92,33 +143,54 @@ bool Capture(UStaticMeshComponent* Mesh, int32 Size, TArray<FFloat16Color>& Pixe
     Pixels.SetNumZeroed(Size * Size);
     const double Radius = FMath::Max(10., double(Mesh->Bounds.SphereRadius));
     const double Focal = .5 * Width / FMath::Tan(PI / 6.);
-    for (const FVector Axis : {FVector::ForwardVector, FVector::RightVector, FVector::UpVector})
-    for (const int32 Sign : {-1, 1})
+    int32 Unresolved = 0;
+    for (const FSample& S : Samples) if (S.Score == 0) ++Unresolved;
+    const int32 Valid = Unresolved;
+    // Keep scene lighting wherever depth agrees. Only fill missing UV texels
+    // with an isolated render, which can lose shadows from other objects.
+    for (const bool Isolated : {false, true})
     {
-        const FVector Forward = Axis * Sign;
-        const FVector Eye = Mesh->Bounds.Origin - Forward * (Radius * 2.25);
-        const FQuat Rotation = Forward.Rotation().Quaternion();
-        Camera->SetWorldLocationAndRotation(Eye, Rotation);
-        Camera->CaptureScene();
-        TArray<FLinearColor> Frame;
-        if (!Target->GameThread_GetRenderTargetResource()->ReadLinearColorPixels(
-                Frame, FReadSurfaceDataFlags(RCM_MinMax)) || Frame.Num() != Width * Width) return false;
-        for (int32 I = 0; I < Samples.Num(); ++I)
+        if (!Unresolved) break;
+        if (Isolated)
         {
-            FSample& S = Samples[I];
-            if (S.Score < 0) continue;
-            const FVector Local = Rotation.UnrotateVector(S.Point - Eye);
-            const double Face = FMath::Abs(S.Normal | (S.Point - Eye).GetSafeNormal());
-            if (Face <= FMath::Max(.15, S.Score) || Local.X <= 0) continue;
-            const int32 X = FMath::FloorToInt(Width * .5 + Focal * Local.Y / Local.X);
-            const int32 Y = FMath::FloorToInt(Width * .5 - Focal * Local.Z / Local.X);
-            if (X < 0 || X >= Width || Y < 0 || Y >= Width) continue;
-            const FLinearColor C = Frame[Y * Width + X];
-            // Alpha stores linear view-space depth. Reject foreground occluders.
-            if (!FMath::IsFinite(C.A) || FMath::Abs(C.A - Local.X) > Local.X / (Focal * Face)) continue;
-            if (!FMath::IsFinite(C.R + C.G + C.B)) continue;
-            S.Score = Face;
-            Pixels[I] = FFloat16Color(FLinearColor(C.R, C.G, C.B, 1));
+            if (Unresolved == Valid)
+            {
+                Reason = TEXT("no visible surface in scene");
+                return false;
+            }
+            Camera->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
+            Camera->ShowOnlyComponent(Mesh);
+        }
+        for (const FVector Axis : {FVector::ForwardVector, FVector::RightVector, FVector::UpVector})
+        for (const int32 Sign : {-1, 1})
+        {
+            const FVector Forward = Axis * Sign;
+            const FVector Eye = Mesh->Bounds.Origin - Forward * (Radius * 2.25);
+            const FQuat Rotation = Forward.Rotation().Quaternion();
+            Camera->SetWorldLocationAndRotation(Eye, Rotation);
+            Camera->CaptureScene();
+            TArray<FLinearColor> Frame;
+            if (!Target->GameThread_GetRenderTargetResource()->ReadLinearColorPixels(
+                    Frame, FReadSurfaceDataFlags(RCM_MinMax)) || Frame.Num() != Width * Width) return false;
+            for (int32 I = 0; I < Samples.Num(); ++I)
+            {
+                FSample& S = Samples[I];
+                if (S.Score < 0 || (Isolated && S.Score > 0 && !S.Recovered)) continue;
+                const FVector Local = Rotation.UnrotateVector(S.Point - Eye);
+                const double Face = FMath::Abs(S.Normal | (S.Point - Eye).GetSafeNormal());
+                if (Face <= FMath::Max(.15, S.Score) || Local.X <= 0) continue;
+                const int32 X = FMath::FloorToInt(Width * .5 + Focal * Local.Y / Local.X);
+                const int32 Y = FMath::FloorToInt(Width * .5 - Focal * Local.Z / Local.X);
+                if (X < 0 || X >= Width || Y < 0 || Y >= Width) continue;
+                const FLinearColor C = Frame[Y * Width + X];
+                // Alpha stores linear view-space depth. Reject foreground occluders.
+                if (!FMath::IsFinite(C.A) || FMath::Abs(C.A - Local.X) > Local.X / (Focal * Face)) continue;
+                if (!FMath::IsFinite(C.R + C.G + C.B)) continue;
+                if (S.Score == 0) --Unresolved;
+                S.Score = Face;
+                S.Recovered = Isolated;
+                Pixels[I] = FFloat16Color(FLinearColor(C.R, C.G, C.B, 1));
+            }
         }
     }
 
@@ -129,6 +201,7 @@ bool Capture(UStaticMeshComponent* Mesh, int32 Size, TArray<FFloat16Color>& Pixe
         if (Samples[I].Score > 0) { ++Covered; Edge.Add(I); }
         else if (Samples[I].Score == 0) ++Missing;
     }
+    Reason = FString::Printf(TEXT("depth coverage %d/%d"), Covered, Valid);
     if (!Covered || Missing * 100 > (Covered + Missing) * 5) return false;
 
     // Dilate valid pixels into the UV padding. Reject larger unobserved holes.
@@ -146,6 +219,11 @@ bool Capture(UStaticMeshComponent* Mesh, int32 Size, TArray<FFloat16Color>& Pixe
         }
         Edge = MoveTemp(Next);
     }
-    return Missing == 0;
+    if (Missing) return false;
+    int32 Recovered = 0;
+    for (const FSample& S : Samples) if (S.Recovered) ++Recovered;
+    UE_LOG(LogTemp, Display, TEXT("Soft Baking %s: %d scene, %d isolated, %d dilated UV texels"),
+        *Mesh->GetOwner()->GetActorLabel(), Covered - Recovered, Recovered, Valid - Covered);
+    return true;
 }
 }
