@@ -7,6 +7,7 @@
 #include "Editor.h"
 #include "FileHelpers.h"
 #include "Engine/World.h"
+#include "GameFramework/WorldSettings.h"
 #include "Engine/Level.h"
 #include "Engine/StaticMeshActor.h"
 #include "Engine/StaticMesh.h"
@@ -34,7 +35,8 @@ bool CheckDirectShadow();
 #endif
 TSharedPtr<FDirectScene> BuildDirect(UWorld* W);
 bool Capture(UStaticMeshComponent* Mesh, const TArray<UStaticMeshComponent*>& Scene,
-    int32 Size, TArray<FFloat16Color>& Pixels, FString& Reason, FDirectScene* Direct, bool Lumen);
+    int32 Size, TArray<FFloat16Color>& Pixels, FString& Reason, FDirectScene* Direct, bool Lumen,
+    bool Recover, int32& Channel, int32& Estimated);
 bool Backup(const FString& Map, const FString& Destination, const FString& Package);
 
 static bool SaveAsset(UObject* Asset)
@@ -148,13 +150,44 @@ static int32 DisableNativeLights(UWorld* W, bool Locked)
     return Disabled;
 }
 
-static FString Run(bool Analyze, int32 Size, bool Interactive, bool Direct = false, bool Lumen = false)
+// Generate a fresh lightmap layout on a duplicate only. The original mesh may
+// be shared by actors in other maps, including excluded Blueprint components.
+static UStaticMesh* RepackUVs(UStaticMesh* Original, const FString& Path)
+{
+    if (!Original || Original->GetNumSourceModels() != 1 || !Original->IsMeshDescriptionValid(0)) return nullptr;
+    const auto& LOD = Original->GetRenderData()->LODResources[0];
+    const int32 Target = LOD.VertexBuffers.StaticMeshVertexBuffer.GetNumTexCoords();
+    if (Target < 1 || Target >= MAX_STATIC_TEXCOORDS) return nullptr;
+    UStaticMesh* Copy = DuplicateObject<UStaticMesh>(Original, CreatePackage(*Path), *FPackageName::GetShortName(Path));
+    if (!Copy) return nullptr;
+    Copy->SetFlags(RF_Public | RF_Standalone | RF_Transactional);
+    auto& Settings = Copy->GetSourceModel(0).BuildSettings;
+    Settings.bGenerateLightmapUVs = true;
+    Settings.MinLightmapResolution = 256;
+    Settings.SrcLightmapIndex = 0;
+    Settings.DstLightmapIndex = Target;
+    Copy->SetLightMapCoordinateIndex(Target);
+    Copy->Build(true);
+    FAssetCompilingManager::Get().FinishAllCompilation();
+    if (!Copy->GetRenderData() || !Copy->GetRenderData()->LODResources.Num() ||
+        int32(Copy->GetRenderData()->LODResources[0].VertexBuffers.StaticMeshVertexBuffer.GetNumTexCoords()) <= Target)
+        return nullptr;
+    return Copy;
+}
+
+static FString Run(bool Analyze, int32 Size, bool Interactive, bool Direct = false, bool Lumen = false, bool Offline = false)
 {
     if (!GEditor || GEditor->PlayWorld) return TEXT("Arrêtez le mode jeu avant de lancer Soft Baking.\nStop PIE before running Soft Baking.");
     UWorld* W = GEditor->GetEditorWorldContext().World();
     if (!W || !W->PersistentLevel || W->GetWorldPartition() || W->PersistentLevel->IsUsingExternalActors()
         || W->GetStreamingLevels().Num() || W->GetNumLevels() != 1)
         return TEXT("Utilisez une carte autonome sans partition ni acteurs externes.\nOnly standalone, non-partitioned maps with internal actors are supported.");
+    if (W->GetWorldSettings()->ActorHasTag(TEXT("SoftBaking.NoLighting.v1")))
+        return TEXT("Repartez de la carte éclairée. / Start from the lit source map.");
+    if (Offline && Interactive && FMessageDialog::Open(EAppMsgType::YesNo, FText::FromString(TEXT(
+        "Copie expérimentale. Estimer les zones invisibles et couper tout éclairage et Lumen en jeu ? Les exclusions, vitres, Blueprints et objets dynamiques seront aussi affichés sans éclairage.\n\n"
+        "Experimental copy. Estimate unseen regions and disable lighting and Lumen in game? Exclusions, glass, Blueprints and dynamic objects will also render without lighting."))) != EAppReturnType::Yes)
+        return TEXT("Annulé. / Cancelled.");
     UPackage* Source = W->GetOutermost();
     const FString Package = Source->GetName();
     const int32 Count = Candidates(W).Num();
@@ -214,7 +247,21 @@ static FString Run(bool Analyze, int32 Size, bool Interactive, bool Direct = fal
         Progress.EnterProgressFrame(1, FText::FromString(C->GetOwner()->GetActorLabel()));
         TArray<FFloat16Color> Pixels;
         FString Reason;
-        bool Ready = Capture(C, Meshes, Size, Pixels, Reason, Scene.Get(), Lumen);
+        int32 Channel = C->GetStaticMesh()->GetLightMapCoordinateIndex();
+        int32 Estimated = 0;
+        bool Ready = Capture(C, Meshes, Size, Pixels, Reason, Scene.Get(), Lumen, Offline, Channel, Estimated);
+        UStaticMesh* Original = C->GetStaticMesh();
+        if (!Ready && Offline && Reason.Contains(TEXT("invalid or overlapping UVs")))
+        {
+            UStaticMesh* Repacked = RepackUVs(Original, Folder / FString::Printf(TEXT("SM_%05d"), Meshes.IndexOfByKey(C)));
+            if (Repacked && C->SetStaticMesh(Repacked))
+            {
+                W->SendAllEndOfFrameUpdates();
+                FlushRenderingCommands();
+                Channel = Repacked->GetLightMapCoordinateIndex();
+                Ready = Capture(C, Meshes, Size, Pixels, Reason, nullptr, Lumen, true, Channel, Estimated);
+            }
+        }
         if (Ready)
         {
             Ready = false;
@@ -233,14 +280,21 @@ static FString Run(bool Analyze, int32 Size, bool Interactive, bool Direct = fal
         }
         if (!Ready)
         {
+            if (C->GetStaticMesh() != Original) C->SetStaticMesh(Original);
             Audit += FString::Printf(TEXT("Ignoré / Skipped %s | %s\n"), *C->GetOwner()->GetName(), *Reason);
             UE_LOG(LogTemp, Display, TEXT("Soft Baking — objet ignoré / skipped %s: %s"), *C->GetOwner()->GetActorLabel(), *Reason);
             continue;
         }
+        if (C->GetStaticMesh() != Original)
+        {
+            if (!SaveAsset(C->GetStaticMesh())) return TEXT("Échec du mesh dupliqué. / Duplicate mesh save failed.");
+            Audit += FString::Printf(TEXT("UV régénérés / Repacked UVs %s\n"), *C->GetStaticMesh()->GetPathName());
+        }
         UMaterial* M = WriteSurface(Folder / FString::Printf(TEXT("M_%05d"), ++Index),
-            C->GetStaticMesh()->GetLightMapCoordinateIndex(), Size, Pixels);
+            Channel, Size, Pixels);
         if (!M) return TEXT("Échec de l’enregistrement des assets. Copie partielle conservée.\nAsset save failed. Partial output retained.");
         Audit += FString::Printf(TEXT("Prêt / Ready %s | %s\n"), *C->GetOwner()->GetName(), *M->GetPathName());
+        if (Offline) Audit += FString::Printf(TEXT("UV %d | Texels estimés / Estimated texels %d\n"), Channel, Estimated);
         Pending.Add(C, M);
     }
     FAssetCompilingManager::Get().FinishAllCompilation();
@@ -264,7 +318,14 @@ static FString Run(bool Analyze, int32 Size, bool Interactive, bool Direct = fal
     const int32 Remaining = LightingDependencies(W);
     const bool Locked = Remaining > 0 || Pending.Num() != Count || Pending.Num() != Meshes.Num();
     int32 Disabled = 0;
-    if (!Locked && Pending.Num() && Interactive && FMessageDialog::Open(EAppMsgType::YesNo, FText::FromString(
+    if (Offline && Pending.Num())
+    {
+        auto* Settings = W->GetWorldSettings();
+        Settings->Modify();
+        Settings->Tags.AddUnique(TEXT("SoftBaking.NoLighting.v1"));
+        Audit += TEXT("Éclairage et Lumen coupés en jeu par SoftBakingRuntime / Lighting and Lumen disabled in game by SoftBakingRuntime\n");
+    }
+    if (!Offline && !Locked && Pending.Num() && Interactive && FMessageDialog::Open(EAppMsgType::YesNo, FText::FromString(
         FString::Printf(TEXT("%d/%d candidats convertis. Désactiver les lumières natives dans la copie ? Aucun matériau éclairé détecté. Les objets dynamiques ou créés en jeu peuvent encore en avoir besoin.\n\nConverted %d/%d candidates. Disable native light actors in the copy? No lit material slots detected. Dynamic or spawned objects may still need lights."), Pending.Num(), Meshes.Num(), Pending.Num(), Meshes.Num()))) == EAppReturnType::Yes)
     {
         Disabled = DisableNativeLights(W, Locked);
@@ -274,6 +335,8 @@ static FString Run(bool Analyze, int32 Size, bool Interactive, bool Direct = fal
     Audit += FString::Printf(TEXT("Lumières désactivées / Lights disabled %d\n"), Disabled);
     if (!FFileHelper::SaveStringToFile(Audit, *(Destination / TEXT("report.txt")), FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
         UE_LOG(LogTemp, Warning, TEXT("Rapport non écrit / Report write failed: %s"), *Destination);
+    if (Offline && Pending.Num())
+        return FString::Printf(TEXT("%d/%d convertis. Éclairage et Lumen coupés en jeu uniquement. %d composants potentiellement affectés.\nBaked %d/%d. Lighting and Lumen disabled in game only. %d potentially affected components.\n%s\n%s"), Pending.Num(), Meshes.Num(), Remaining, Pending.Num(), Meshes.Num(), Remaining, *Output, *Destination);
     const FString Notice = Locked ? FString::Printf(
         TEXT("\nLights kept: %d potentially lit components or incomplete bake. See Output Log."), Remaining) : FString();
     const FString French = Interactive ? FString::Printf(TEXT("%d/%d objets convertis. %s\nCarte %s\nSauvegarde %s\n\n"),
@@ -307,17 +370,19 @@ public:
         TArray<int32> Options = {0, 256, 512, 1024, -256, -512, -1024};
 #if ENGINE_MINOR_VERSION >= 1
         Options.Add(1512);
+        Options.Add(2512);
 #endif
         for (int32 Option : Options)
         {
-            const bool Lumen = Option == 1512;
+            const bool Offline = Option == 2512;
+            const bool Lumen = Option == 1512 || Offline;
             const int32 Size = Lumen ? 512 : FMath::Abs(Option);
             const bool Direct = Option < 0;
-            const FString Title = Lumen ? TEXT("Sauvegarde + Lumen GI / Backup + Lumen GI (512 px, alpha)") : Direct ? FString::Printf(TEXT("Sauvegarde + UV Direct expérimental / Backup + UV Direct (experimental, %d px)"), Size) : Size ? FString::Printf(TEXT("Sauvegarde + Bake / Backup + Bake (%d px)"), Size) : TEXT("Analyser le niveau / Analyze level");
+            const FString Title = Offline ? TEXT("Copie sans éclairage en jeu / Lighting-free game copy (512 px, expérimental / experimental)") : Lumen ? TEXT("Sauvegarde + Lumen GI / Backup + Lumen GI (512 px, alpha)") : Direct ? FString::Printf(TEXT("Sauvegarde + UV Direct expérimental / Backup + UV Direct (experimental, %d px)"), Size) : Size ? FString::Printf(TEXT("Sauvegarde + Bake / Backup + Bake (%d px)"), Size) : TEXT("Analyser le niveau / Analyze level");
             Section.AddMenuEntry(*FString::Printf(TEXT("SoftBake%d"), Option), FText::FromString(Title),
                 FText::FromString(Lumen ? TEXT("Capture des rebonds diffus, sans reflets Lumen / Capture diffuse bounces without Lumen reflections") : Direct ? TEXT("Éclairage diffus direct sans capture. Sans Lumen ni reflets. / Direct diffuse lighting without captures. No Lumen or reflections.") : TEXT("Maillages statiques / Static meshes")), FSlateIcon(),
-                FUIAction(FExecuteAction::CreateLambda([Size, Direct, Lumen] {
-                    FMessageDialog::Open(EAppMsgType::Ok, FText::FromString(SoftBake::Run(!Size, Size, true, Direct, Lumen)));
+                FUIAction(FExecuteAction::CreateLambda([Size, Direct, Lumen, Offline] {
+                    FMessageDialog::Open(EAppMsgType::Ok, FText::FromString(SoftBake::Run(!Size, Size, true, Direct, Lumen, Offline)));
                 })));
         }
     }

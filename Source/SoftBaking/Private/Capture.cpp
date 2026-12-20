@@ -41,13 +41,12 @@ TSharedPtr<FDirectScene> BuildDirect(UWorld* W)
 }
 
 // LOD0 render vertices contain generated lightmap UVs as well as authored channels.
-static bool Rasterize(UStaticMeshComponent* Mesh, int32 Size, TArray<FSample>& Samples, bool Direct)
+static bool Rasterize(UStaticMeshComponent* Mesh, int32 Size, TArray<FSample>& Samples, bool Direct, int32 Channel)
 {
     const UStaticMesh* Asset = Mesh->GetStaticMesh();
     const auto& LOD = Asset->GetRenderData()->LODResources[0];
     const auto& VB = LOD.VertexBuffers;
     const auto Indices = LOD.IndexBuffer.GetArrayView();
-    const int32 Channel = Asset->GetLightMapCoordinateIndex();
     const FTransform Transform = Mesh->GetComponentTransform();
     Samples.SetNum(Size * Size);
     int32 Used = 0;
@@ -57,7 +56,6 @@ static bool Rasterize(UStaticMeshComponent* Mesh, int32 Size, TArray<FSample>& S
     {
         FVector P[3], Normals[3];
         FVector2D UV[3];
-        if (Direct)
         {
             while (Section < LOD.Sections.Num() && uint32(I) >= LOD.Sections[Section].FirstIndex + 3*LOD.Sections[Section].NumTriangles) ++Section;
             if (!LOD.Sections.IsValidIndex(Section)) return false;
@@ -94,12 +92,12 @@ static bool Rasterize(UStaticMeshComponent* Mesh, int32 Size, TArray<FSample>& S
             if (S.Score < 0) ++Used;
             S.Point = Q;
             S.Normal = N;
+            S.Slot = LOD.Sections[Section].MaterialIndex;
             if (Direct)
             {
                 S.Normal = ((1.-U-V)*Normals[0]+U*Normals[1]+V*Normals[2]).GetSafeNormal();
                 S.Face = (S.Normal | N) < 0 ? -N : N;
                 S.UV = UV[0] + U*(UV[1]-UV[0]) + V*(UV[2]-UV[0]);
-                S.Slot = LOD.Sections[Section].MaterialIndex;
             }
             S.Score = 0;
         }
@@ -153,13 +151,29 @@ static bool Enclosed(UStaticMeshComponent* Mesh, const TArray<UStaticMeshCompone
 }
 
 bool Capture(UStaticMeshComponent* Mesh, const TArray<UStaticMeshComponent*>& Scene,
-    int32 Size, TArray<FFloat16Color>& Pixels, FString& Reason, FDirectScene* Direct, bool Lumen)
+    int32 Size, TArray<FFloat16Color>& Pixels, FString& Reason, FDirectScene* Direct, bool Lumen,
+    bool Recover, int32& Channel, int32& Estimated)
 {
     TArray<FSample> Samples;
     Reason = TEXT("dans un autre solide / inside another solid");
     if (Enclosed(Mesh, Scene)) return false;
     Reason = TEXT("UV invalides ou superposés / invalid or overlapping UVs");
-    if (!Rasterize(Mesh, Size, Samples, Direct != nullptr)) return false;
+    Estimated = 0;
+    if (!Rasterize(Mesh, Size, Samples, Direct != nullptr, Channel))
+    {
+        if (!Recover) return false;
+        const auto& VB = Mesh->GetStaticMesh()->GetRenderData()->LODResources[0].VertexBuffers;
+        const int32 Count = VB.StaticMeshVertexBuffer.GetNumTexCoords();
+        int32 Alternative = INDEX_NONE;
+        for (int32 UV = 0; UV < Count; ++UV)
+        {
+            if (UV == Channel) continue;
+            Samples.Reset();
+            if (Rasterize(Mesh, Size, Samples, false, UV)) { Alternative = UV; break; }
+        }
+        if (Alternative == INDEX_NONE) return false;
+        Channel = Alternative;
+    }
 
     int32 Valid = 0;
     for (const auto& S : Samples) if (S.Score == 0) ++Valid;
@@ -275,7 +289,50 @@ bool Capture(UStaticMeshComponent* Mesh, const TArray<UStaticMeshComponent*>& Sc
         else if (Samples[I].Score == 0) ++Missing;
     }
     Reason = FString::Printf(TEXT("couverture en profondeur / depth coverage %d/%d"), Covered, Valid);
-    if (!Covered || Missing * 100 > (Covered + Missing) * 5) return false;
+    if (!Covered || Missing * 100 > Valid * (Recover ? 25 : 5)) return false;
+
+    // Opt-in approximation. Only measured samples from the same material slot
+    // can contribute. Never let a reconstructed sample seed another estimate.
+    if (Recover && Missing)
+    {
+        struct FMean
+        {
+            FLinearColor Sum = FLinearColor::Black;
+            int32 Count = 0;
+            void Add(const FLinearColor& Color) { Sum += Color; ++Count; }
+        };
+        TMap<int32, FMean> Slots;
+        TMap<FIntVector, TMap<int32, FMean>> Grid;
+        const double Scale = 32. / FMath::Max(1., double(Mesh->Bounds.SphereRadius));
+        auto Cell = [&](const FVector& Point)
+        {
+            const FVector P = (Point - Mesh->Bounds.Origin) * Scale;
+            return FIntVector(FMath::FloorToInt(P.X), FMath::FloorToInt(P.Y), FMath::FloorToInt(P.Z));
+        };
+        for (int32 I : Edge)
+        {
+            const FSample& S = Samples[I];
+            const FLinearColor Color(Pixels[I]);
+            Slots.FindOrAdd(S.Slot).Add(Color);
+            Grid.FindOrAdd(Cell(S.Point)).FindOrAdd(S.Slot).Add(Color);
+        }
+        for (int32 I = 0; I < Samples.Num(); ++I)
+        {
+            FSample& S = Samples[I];
+            if (S.Score != 0) continue;
+            const FMean* Mean = nullptr;
+            if (const auto* Bin = Grid.Find(Cell(S.Point))) Mean = Bin->Find(S.Slot);
+            if (!Mean) Mean = Slots.Find(S.Slot);
+            if (!Mean || !Mean->Count) return false;
+            FLinearColor Color = Mean->Sum / float(Mean->Count);
+            Color.A = 1;
+            Pixels[I] = FFloat16Color(Color);
+            S.Score = 1;
+            Edge.Add(I);
+            ++Estimated;
+        }
+        Missing = 0;
+    }
 
     // Dilate valid pixels into the UV padding. Reject larger unobserved holes.
     for (int32 Pass = 0; Pass < 8; ++Pass)

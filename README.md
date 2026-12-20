@@ -1,10 +1,32 @@
 # Soft Baking
 
-Français · [English](README.md#english) | Unreal Engine 5 · Éditeur · **1.0.0**
+Français · [English](README.md#english) | Unreal Engine 5 · Éditeur · **1.1.0-preview.1**
 
 Transformez les surfaces statiques opaques en matériaux Unlit dans une nouvelle carte. Les objets restent séparés et conservent leurs transformations, leur hiérarchie et leurs collisions. Chaque acteur converti reçoit une texture HDR et un matériau qui remplace localement ses matériaux d’origine. Les assets générés fonctionnent sans module Soft Baking à l’exécution.
 
-## Version stable · périmètre et contrôles
+## Aperçu 1.1 · copie sans éclairage en jeu
+
+Sous **Outils → Soft Baking → Copie sans éclairage en jeu**, enregistrez d’abord la carte autonome et utilisez les prérequis Lumen GI ci-dessous. Acceptez l’avertissement uniquement si l’aspect des exclusions sans éclairage convient. Le plugin sauvegarde le niveau avant de créer la copie. Le bake à 512 px utilise Lumen GI indépendamment du trajet du joueur. Le mode standard conserve ses seuils et ses protections.
+
+- Sur cette copie uniquement, les zones manquantes sont estimées avec la moyenne des mesures du même emplacement de matériau dans une cellule spatiale, puis du même emplacement sur l’objet si la cellule est vide. Au-delà de 25 % de texels manquants ou sans mesure pour un emplacement nécessaire, le mesh reste exclu. Une estimation peut lisser les ombres et les détails.
+- Si les UV échouent, le plugin essaie les autres canaux puis, pour un mesh à un seul modèle source et un canal libre, tente un dépliage de lightmap sur un duplicata. Consultez `report.txt` pour le canal, les estimations et les duplicatas. Les matériaux et meshes sources restent intacts.
+- **Gardez le plugin actif dans le jeu packagé.** Le module `SoftBakingRuntime` détecte le tag `SoftBaking.NoLighting.v1` dans les paramètres du monde. Il coupe l’éclairage, les ombres dynamiques, la GI et les reflets Lumen pour les vues de jeu de ce monde, même si des exclusions subsistent. Les acteurs lumière restent en place, les réglages globaux du projet restent inchangés et la vue éditeur peut rester éclairée. Testez en jeu. Le rapport peut donc indiquer zéro lumière native désactivée.
+- Les objets dynamiques et les Blueprints ne sont pas convertis. Leur rendu change aussi. Les ombres des arbres sur le terrain disparaissent sur ArchVis. Pour revenir au rendu hybride, retirez le tag de la copie dans World Settings. Pour retrouver les matériaux originaux, rouvrez la carte source.
+- Aperçu testé sur UE 5.9.0 Win64 uniquement. Les validations des autres moteurs ci-dessous concernent la 1.0.0.
+
+### ArchVis · mesures Shipping 5.9.0
+
+Sur les 174 acteurs de mesh natifs, 46 sont candidats. En 1.0, 21 échouaient au contrôle de profondeur (plus de 5 % absents ou trous subsistant après huit passes de dilatation) et CWall_004 échouait au contrôle UV. L’aperçu convertit les 46, dont un duplicata avec UV régénérés. 168 026 texels sur 5 784 023 sont estimés (2,9 %). Les 128 autres composants potentiellement éclairés restent hors bake.
+
+| Variante / Variant | FPS | P95 ms | GPU ms |
+|---|---:|---:|---:|
+| A · Original + Lumen | 222.80 | 5.44 | 3.81 |
+| B · Bake + Lumen | 223.41 | 5.45 | 3.62 |
+| C · Bake sans éclairage / unlit | 412.85 | 2.93 | 1.42 |
+
+Même copie ArchVis adaptée que ci-dessous, Windows Shipping hors écran, i9-14900K, RTX 5070 Ti, DX12 SM6, GI Épique, 1 920 × 1 080 à 100 %, VSync désactivée. Neuf lancements (ABC, CAB, BCA). Après 600 images de chauffe, trois boucles identiques de 600 images par lancement. Médianes des trois lancements par variante. FPS calculés avec le temps moyen entre débuts de trame, P95 en millisecondes, temps GPU moyen par lancement via RHI. Les quatre indicateurs de rendu (éclairage, GI Lumen, reflets Lumen, ombres dynamiques) sont contrôlés sur les 16 200 images. Les réglages du projet restent identiques. C gagne 85,3 % de FPS face à A sur ce trajet avec une apparence différente. Les dalles sont plus sombres dans B et C. Le bake seul apporte peu ici.
+
+## 1.0.0 stable · périmètre et contrôles
 
 La version stable couvre les cartes autonomes Win64 avec Static Mesh Actors opaques. Le mode par captures standard est le point de départ. UV Direct et Lumen GI restent expérimentaux. Le plugin ne garantit ni un gain de FPS ni un rendu identique au viewport.
 
@@ -137,11 +159,33 @@ Sur la même copie ArchVis à 512 px, UV Direct convertit 20 objets sur 46. Un o
 
 # English
 
-[Français](README.fr.md) · English | Unreal Engine 5 · Editor · **1.0.0**
+[Français](README.fr.md) · English | Unreal Engine 5 · Editor · **1.1.0-preview.1**
 
 Turn opaque static props into individual Unlit surfaces in a new level. The source meshes, transforms, hierarchy, collisions and material assets stay shared. Each converted actor receives a separate HDR texture and a material override. No runtime plugin is required by these generated assets.
 
-## Stable release · scope and checks
+## 1.1 preview · lighting-free game copy
+
+Save your standalone map and meet the Lumen GI prerequisites below. Choose **Tools → Soft Baking → Lighting-free game copy**. Accept the warning only if you can tolerate unlit exclusions. The plugin backs up the level before creating the copy. The 512 px bake uses Lumen GI independently of the player path. Standard mode retains its thresholds and safeguards.
+
+- For this copy only, missing samples use the mean measured color for the same material slot within a spatial cell, falling back to that slot across the object. Meshes with more than 25% missing texels or no measurement for a required slot are skipped. Estimation can smooth shadows and details.
+- If UV validation fails, the plugin tries other channels, then attempts a lightmap unwrap on a duplicate for meshes with one source model and a spare channel. Check `report.txt` for channels, estimates and duplicates. Original meshes and materials stay intact.
+- **Keep the plugin enabled in the packaged game.** The `SoftBakingRuntime` module detects the `SoftBaking.NoLighting.v1` world settings tag. It switches off lighting, dynamic shadows, Lumen GI and reflections for game views of that world, even with exclusions. Light actors stay in place, global project settings remain unchanged and the editor viewport may remain lit. Test in game. The report can therefore show zero native lights switched off.
+- Dynamic objects and Blueprints are not converted. Their appearance also changes. Tree shadows on the ground disappear in ArchVis. To restore hybrid rendering, remove the tag in the copy’s World Settings. To restore original materials, reopen the source map.
+- Preview tested on UE 5.9.0 Win64 only. Other engine validations below refer to 1.0.0.
+
+### ArchVis · Shipping 5.9.0 results
+
+Of 174 native mesh actors, 46 qualified. In 1.0, 21 failed depth coverage (more than 5% missing or gaps after eight dilation passes) and CWall_004 failed UV validation. The preview converts all 46, including one duplicate with regenerated UVs. 168,026 out of 5,784,023 texels are estimated (2.9%). The other 128 potentially lit components remain outside the bake.
+
+| Variante / Variant | FPS | P95 ms | GPU ms |
+|---|---:|---:|---:|
+| A · Original + Lumen | 222.80 | 5.44 | 3.81 |
+| B · Bake + Lumen | 223.41 | 5.45 | 3.62 |
+| C · Bake sans éclairage / unlit | 412.85 | 2.93 | 1.42 |
+
+Same adapted ArchVis copy described below, offscreen Windows Shipping, i9-14900K, RTX 5070 Ti, DX12 SM6, Epic GI, 1920 × 1080 at 100%, VSync off. Nine launches (ABC, CAB, BCA). After 600 warm-up frames, three identical 600-frame loops per launch. Medians across three launches per variant. FPS from mean frame-start intervals, P95 in milliseconds, mean GPU time per launch via RHI. Four rendering flags (lighting, Lumen GI, Lumen reflections, dynamic shadows) checked across all 16,200 frames. Project settings remain identical. C gains 85.3% FPS over A along this route with a change in appearance. Paving is darker in B and C. Baking alone makes little difference here.
+
+## 1.0.0 stable · scope and checks
 
 The stable release covers standalone Win64 maps with opaque Static Mesh Actors. Start with standard captures. UV Direct and Lumen GI remain experimental. The plugin guarantees neither a frame rate gain nor an exact viewport match.
 
