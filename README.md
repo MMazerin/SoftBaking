@@ -37,6 +37,10 @@ Six temporary scene captures around each object record HDR color and depth. The 
 
 This approximation can freeze reflections, miss indirect lighting or produce seams and color bleed. Check concave objects, thin surfaces, other LODs, Nanite fallback geometry and exposure. Moving a baked object leaves its captured lighting fixed. The plugin does not generate UVs, merge meshes, disable Lumen globally or reproduce a complete Lumen render. Individual textures and materials may raise memory and draw costs. Compare GPU time and memory on your target scene before deployment.
 
+## Tested builds
+
+The Win64 Development Editor build and the two-cube conversion test passed on UE 5.0.3, 5.1.1, 5.2.1, 5.3.2, 5.4.4, 5.5.4, 5.6.1, 5.7.4, 5.8.4, 5.9.0. For 5.3–5.6 the build environment excluded conflicting third-party plugins. The 5.1 test reported success but the unattended host had to be closed separately. No production performance benchmark or visual comparison has been completed.
+
 ## Verification
 
 In an isolated UAT **HostProject** with the plugin enabled, run the editor with a graphics device and the following arguments. The test creates temporary levels and changes the active map.

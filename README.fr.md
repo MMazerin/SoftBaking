@@ -37,6 +37,10 @@ Six captures temporaires autour de chaque objet enregistrent la couleur HDR et l
 
 La méthode peut figer des reflets, perdre de la lumière indirecte et créer des coutures ou des débordements de couleur. Contrôlez les objets concaves, les parois fines, les autres LOD, les géométries de secours Nanite et l’exposition. Un objet déplacé conserve son ancien éclairage. Cette version ne génère pas d’UV, ne fusionne aucun mesh, ne désactive pas Lumen globalement et ne reproduit pas tout le rendu Lumen. Les textures et matériaux individuels peuvent augmenter la mémoire et le coût des appels de rendu. Mesurez le temps GPU et la mémoire sur votre scène avant exploitation.
 
+## Versions testées
+
+Compilation Win64 Development Editor et test des deux cubes réussis sous UE 5.0.3, 5.1.1, 5.2.1, 5.3.2, 5.4.4, 5.5.4, 5.6.1, 5.7.4, 5.8.4, 5.9.0. Pour les versions 5.3 à 5.6, les plugins tiers en conflit ont été exclus de l’environnement de compilation. Sous 5.1, le test a réussi puis l’hôte sans interface a dû être fermé séparément. La fidélité visuelle et les performances en production restent à mesurer.
+
 ## Vérification
 
 Sur un **HostProject** temporaire isolé généré par UAT, activez le plugin et lancez l’éditeur avec un périphérique graphique et les arguments suivants. Le test crée des cartes temporaires et change la carte active.
